@@ -80,6 +80,14 @@ def from_page(page):
     return Geometry(tuple(page.get_bbox()), page.get_rotation())
 
 
+def image_for(page, rgb=False, dpi=300):
+    bitmap = page.render(scale=dpi / 72, grayscale=not rgb)
+    try:
+        return bitmap.to_pil().copy()
+    finally:
+        bitmap.close()
+
+
 def width(codepoint):
     # Standard proportional advances improve Latin selection inside each fitted word.
     char = chr(codepoint)

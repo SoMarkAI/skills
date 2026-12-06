@@ -18,6 +18,7 @@ from xml.etree import ElementTree
 Box = tuple[float, float, float, float]
 TOKEN = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]|[^\s\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+")
 BBOX = re.compile(r"(?:x_bboxes|bbox) (\d+) (\d+) (\d+) (\d+)")
+WORD_CONFIDENCE = re.compile(r"x_wconf (\d+(?:\.\d+)?)")
 NUMBER = re.compile(r"^[+−-]?\d[\d,.]*(?:[eE][+−-]?\d+)?$")
 NUMBER_OCR = re.compile(r"^[+\-]?[\dIlO,.]+(?:[eE][+\-]?[\dIlO]+)?$")
 NUMBER_ALIASES = str.maketrans({"I": "1", "l": "1", "O": "0"})
@@ -29,6 +30,7 @@ class Glyph:
     text: str
     bbox: Box
     line: int
+    confidence: float = 0
 
 
 @dataclass(frozen=True)
@@ -79,7 +81,8 @@ class LocalOCR:
             return [], []
         png = BytesIO()
         image.crop(bounds).save(png, format="PNG")
-        args = [self.binary, "stdin", "stdout", "-l", self.language, "--dpi", "300",
+        dpi = str(round(min(sx, sy) * 72))
+        args = [self.binary, "stdin", "stdout", "-l", self.language, "--dpi", dpi,
                 "--psm", "11" if sparse else "6", "-c", "hocr_char_boxes=1",
                 "-c", "tessedit_create_hocr=1"]
         result = subprocess.run(args, input=png.getvalue(), check=True, capture_output=True,
@@ -105,7 +108,9 @@ def read_hocr(raw, origin, scale):
                         glyphs.append(Glyph(item.text, box, line_number))
             if glyphs:
                 result.extend(glyphs)
-                words.append(Glyph("".join(g.text for g in glyphs), union(g.bbox for g in glyphs), line_number))
+                conf = WORD_CONFIDENCE.search(word.get("title", ""))
+                words.append(Glyph("".join(g.text for g in glyphs), union(g.bbox for g in glyphs),
+                                   line_number, float(conf[1]) if conf else 0))
     return result, words
 
 

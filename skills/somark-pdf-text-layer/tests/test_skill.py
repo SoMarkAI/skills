@@ -4,20 +4,25 @@
 # ///
 """Offline regression tests for the shipped skill."""
 
+import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import pypdfium2 as pdfium
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import NumberObject
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from add_text_layer import add_page, native_boxes, verify
+from add_text_layer import add_page, run, verify
 from alignment import Glyph, LocalOCR, Placement, align
 from pdf_overlay import dictionary, from_page, name, stream, write_overlay
 from somark_content import content_regions, inline_text, read_pages
+from text_preflight import inspect_page, read_text_layer
 
 
 class SkillTests(unittest.TestCase):
@@ -85,8 +90,8 @@ class SkillTests(unittest.TestCase):
                 page = pdf[number]
                 text = page.get_textpage()
                 self.assertIn("例子 𠮷 λ≈3", text.get_text_bounded())
-                boxes = native_boxes(page, from_page(page))
-                self.assertTrue(all(38 < x < 142 and 57 < y < 77 for x,y in boxes))
+                glyphs = read_text_layer(page, from_page(page)).glyphs
+                self.assertTrue(glyphs and all(38 < g.x < 142 and 57 < g.y < 77 for g in glyphs))
                 text.close()
                 page.close()
             pdf.close()
@@ -113,6 +118,110 @@ class SkillTests(unittest.TestCase):
             self.assertEqual([item.text for item in items], ["Scanned text"])
             page.close()
             doc.close()
+
+
+def fixture_pdf(path, *, pages=1, raster=False, words="Original text layer"):
+    writer = PdfWriter()
+    for index in range(pages):
+        page = writer.add_blank_page(width=200, height=180)
+        instructions = []
+        resources = dictionary()
+        if raster:
+            pixels = bytes(25 if 12 <= y < 45 and 8 <= x <= 32 else 255
+                           for y in range(70) for x in range(50))
+            image = writer._add_object(stream(pixels, Type=name("XObject"), Subtype=name("Image"),
+                                             Width=NumberObject(50), Height=NumberObject(70),
+                                             ColorSpace=name("DeviceGray"), BitsPerComponent=NumberObject(8)))
+            resources[name("XObject")] = dictionary(Im=image)
+            instructions.append("q 175 0 0 135 10 10 cm /Im Do Q")
+        if words and index == 0:
+            font = writer._add_object(dictionary(Type=name("Font"), Subtype=name("Type1"), BaseFont=name("Helvetica")))
+            resources[name("Font")] = dictionary(F1=font)
+            instructions.append(f"BT /F1 12 Tf 20 145 Td ({words}) Tj ET")
+        page[name("Resources")] = resources
+        page[name("Contents")] = writer._add_object(stream("\n".join(instructions).encode("ascii")))
+    with path.open("wb") as handle:
+        writer.write(handle)
+
+
+def arguments(path, **overrides):
+    defaults = dict(source=path, json=None, output=None, report=None, geometry="block", ocr_lang="eng",
+                    image_ocr=False, force_parse=False)
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def records():
+    return {"pages": [{"page_num": 0, "page_size": {"w": 200, "h": 180}, "blocks": [
+        {"idx": 1, "type": "text", "bbox": [20, 75, 155, 95], "content": "Recovered PDF words"},
+    ]}]}
+
+
+class PreflightTests(unittest.TestCase):
+    def test_native_pdf_skips_api_even_when_output_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            original, output, report = [base / name for name in ("native.pdf", "present.pdf", "report.json")]
+            fixture_pdf(original)
+            output.write_bytes(b"preserve this output")
+            with patch("add_text_layer.parse_source", side_effect=AssertionError("unexpected SoMark request")):
+                result, code = run(arguments(original, output=output, report=report, geometry="ocr", ocr_lang="missing_lang"))
+            self.assertEqual((result["status"], code), ("already_searchable", 0))
+            self.assertEqual(result["output"], str(original.resolve()))
+            self.assertFalse(json.loads(report.read_text())["somark_used"])
+            self.assertEqual(output.read_bytes(), b"preserve this output")
+
+    def test_single_native_page_and_blank_page_skip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "native-with-blank.pdf"
+            fixture_pdf(source, pages=2)
+            with patch("add_text_layer.parse_source", side_effect=AssertionError("unexpected SoMark request")):
+                result, code = run(arguments(source))
+            self.assertEqual((result["status"], code), ("already_searchable", 0))
+            self.assertEqual([p["status"] for p in result["preflight"]], ["readable", "blank"])
+
+    def test_mixed_folder_only_parses_needed_pdfs_and_reports_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            fixture_pdf(base / "a_native.pdf")
+            fixture_pdf(base / "b_scan.PDF", raster=True, words="")
+            fixture_pdf(base / "c_partial.pdf", raster=True, words="Native header")
+            blank = base / "hidden-original"
+            fixture_pdf(blank, raster=True, words="")
+            with pdfium.PdfDocument(blank) as pdf:
+                page = pdf[0]
+                geometry = from_page(page)
+                page.close()
+            write_overlay(blank, base / "d_broken.pdf", {0:(geometry, [
+                Placement("������", (20,75,151,95), "block", 0),
+            ])})
+            (base / "e_invalid.pdf").write_text("invalid PDF", encoding="utf-8")
+            (base / "skip.txt").write_text("ignored", encoding="utf-8")
+            with patch("add_text_layer.parse_source", return_value=records()) as parse:
+                result, code = run(arguments(base))
+            self.assertEqual(code, 1)
+            self.assertEqual([call.args[0].name for call in parse.call_args_list],
+                             ["b_scan.PDF", "c_partial.pdf", "d_broken.pdf"])
+            self.assertEqual(result["summary"], {"already_searchable": 1, "generated": 3, "failed": 1})
+            self.assertEqual(result["files"][3]["preflight"][0]["reason"], "unreadable_unicode")
+            self.assertEqual(result["files"][2]["preflight"][0]["reason"], "image_coverage_unverified")
+            for result_file in result["files"][1:4]:
+                self.assertIn("Recovered PDF words", PdfReader(result_file["output"]).pages[0].extract_text())
+            self.assertEqual(json.loads(Path(result["report"]).read_text())["summary"], result["summary"])
+
+    def test_scan_validation_checks_word_identity_and_position(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "scan-with-layer.pdf"
+            fixture_pdf(source, raster=True, words="Searchable copy")
+            with pdfium.PdfDocument(source) as pdf:
+                page = pdf[0]
+                words = [Glyph("Searchable", (20, 27, 83, 37), 0, 96), Glyph("copy", (84, 27, 122, 37), 0, 96)]
+                ocr = SimpleNamespace(binary=True, scan=lambda *a, **kw: ([], words))
+                self.assertEqual(inspect_page(page, ocr)["status"], "readable")
+                words.append(Glyph("Missing", (25, 87, 85, 97), 1, 99))
+                words.append(Glyph("paragraph", (89, 87, 161, 97), 1, 99))
+                self.assertEqual(inspect_page(page, ocr)["reason"], "image_text_not_covered")
+                page.close()
 
 
 if __name__ == "__main__":
