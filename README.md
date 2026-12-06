@@ -20,6 +20,7 @@ Works with Claude Code, Cursor, Cline, OpenCode, and [40+ other agents](https://
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **somark-document-parser**    | Parse PDFs, Word, PowerPoint, and images into structured Markdown, JSON                                                                                                |
 | **pdf-online**                | Parse a document once with SoMark and publish it as an editable Feishu, DingTalk, or Notion document, spreadsheet, table, or database                                  |
+| **somark-pdf-text-layer** | Add a searchable Unicode text layer to scanned PDFs while preserving the original appearance |
 | **image-parser**              | Core image OCR capability that returns text with precise coordinates (OCR + location awareness)                                                                        |
 | **illustrations-local-storage** | Persist remote SoMark Markdown images as sequentially named local JPEG files with rewritten Markdown references                                                       |
 | **get-catalog-tree**          | Extract a document's heading hierarchy as a reusable nested catalog JSON, preserving page and source-block references                                                  |
