@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from add_text_layer import add_page, run, verify
 from alignment import Glyph, LocalOCR, Placement, align
 from pdf_overlay import dictionary, from_page, name, stream, write_overlay
-from somark_content import content_regions, inline_text, read_pages
+from somark_content import content_regions, inline_text, read_pages, table_layout
 from text_preflight import inspect_page, read_text_layer
 
 
@@ -37,6 +37,72 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(mathml, [["(x)/(2)"]])
         self.assertEqual(content_regions({"type":"table","format":"html","content":
                          r"<table><tr><td>&#177;5</td><td>$\lambda$</td></tr></table>"}), [["±5", "λ"]])
+
+    def test_table_grid_preserves_headers_spans_and_empty_cells(self):
+        layout = table_layout({
+            "type": "table", "format": "html",
+            "content": '<table><thead><tr><th rowspan="2" scope="col">Measure</th>'
+                       '<th colspan="2">Results</th></tr><tr><th>A</th><th>B</th></tr></thead>'
+                       '<tbody><tr><td>Power</td><td></td><td>1321</td></tr></tbody></table>',
+        })
+        self.assertEqual(layout.columns, 3)
+        self.assertEqual(layout.text_rows, [["Measure", "Results"], ["A", "B"], ["Power", "", "1321"]])
+        self.assertEqual([(cell.row, cell.column, cell.rowspan, cell.colspan, cell.header)
+                          for cell in layout.rows[0]], [(0, 0, 2, 1, True), (0, 1, 1, 2, True)])
+        self.assertEqual([cell.column for cell in layout.rows[1]], [1, 2])
+        self.assertEqual(layout.rows[2][1].text, "")
+        markdown = table_layout({"type":"table","format":"markdown",
+                                 "content": r"| Code | Amount |" + "\n|---|---:|\n" + r"| A\|B | 1321 |"})
+        self.assertEqual(markdown.text_rows, [["Code", "Amount"], ["A|B", "1321"]])
+        self.assertTrue(all(cell.header for cell in markdown.rows[0]))
+
+    def test_table_pdf_links_cells_to_text_and_preserves_previous_tags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            source = base / "scan.pdf"
+            first, second = base / "tagged.pdf", base / "tagged-twice.pdf"
+            fixture_pdf(source, raster=True, words="")
+            record = {"page_size": {"w": 200, "h": 180}, "blocks": [
+                {"type": "table", "format": "html", "bbox": [10, 20, 180, 95],
+                 "content": '<table><tr><th rowspan="2" scope="col">Measure</th>'
+                            '<th colspan="2">Results</th></tr><tr><td></td><td>1321</td></tr></table>'},
+            ]}
+            with pdfium.PdfDocument(source) as doc:
+                page = doc[0]
+                geo, placements, report = add_page(page, record, LocalOCR("eng", "block"), False)
+                page.close()
+            plans = {0:(geo, placements)}
+            write_overlay(source, first, plans, blocks={0: report})
+            verify(source, first, plans)
+            write_overlay(first, second, plans, blocks={0: report})
+            verify(first, second, plans)
+
+            for output, count in ((first, 1), (second, 2)):
+                reader = PdfReader(output)
+                root = reader.root_object["/StructTreeRoot"]
+                tables = root["/K"]["/K"]
+                self.assertEqual(len(tables), count)
+                page = reader.pages[0]
+                parent_key, parents = root["/ParentTree"]["/Nums"]
+                self.assertEqual(page["/StructParents"], parent_key)
+                markers = [operands[1]["/MCID"] for operands, operator in page.get_contents().operations if operator == b"BDC"]
+                self.assertEqual(markers, list(range(count * 4)))
+                self.assertEqual(len(parents.get_object()), count * 4)
+                for index, ref in enumerate(tables):
+                    table = ref.get_object()
+                    self.assertEqual(table["/S"], "/Table")
+                    rows = [item.get_object() for item in table["/K"]]
+                    self.assertEqual([row["/S"] for row in rows], ["/TR", "/TR"])
+                    header, merged = [cell.get_object() for cell in rows[0]["/K"]]
+                    empty, value = [cell.get_object() for cell in rows[1]["/K"]]
+                    self.assertEqual((header["/S"], header["/A"]["/RowSpan"], header["/A"]["/Scope"]),
+                                     ("/TH", 2, "/Column"))
+                    self.assertEqual(merged["/A"]["/ColSpan"], 2)
+                    self.assertEqual(empty["/S"], "/TD")
+                    self.assertEqual(empty["/K"], index * 4 + 2)
+                    self.assertEqual(value["/K"], index * 4 + 3)
+                    self.assertEqual(parents.get_object()[value["/K"]], rows[1]["/K"][1])
+                reader.close()
 
     def test_same_value_keeps_separate_occurrences(self):
         expected = "A 12,800.00 B 12,800.00"

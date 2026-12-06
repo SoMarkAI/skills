@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from io import BytesIO
 import math
 from dataclasses import dataclass
@@ -179,12 +180,16 @@ def command(p: Placement, page_height, glyph_ids, resource, space_after):
     return f"BT /{resource} {size:.5f} Tf 3 Tr {scale:.5f} Tz 1 0 0 1 {x0:.5f} {baseline:.5f} Tm <{hex_text}> Tj ET"
 
 
-def write_overlay(source, output, plans):
+def write_overlay(source, output, plans, *, blocks=None):
     writer = PdfWriter(source, incremental=True)
     points = sorted({ord(char) for _, placements in plans.values() for item in placements for char in item.text})
     if not points:
         return False
     glyph_ids, font = make_font(writer, sorted({32, *points}))
+    tagger = None
+    if blocks and any(block.get("table") and block.get("ranges") for items in blocks.values() for block in items):
+        from pdf_tags import StructureWriter
+        tagger = StructureWriter(writer)
     for index, (geometry, placements) in plans.items():
         page = writer.pages[index]
         resources = DictionaryObject(page.get("/Resources", DictionaryObject()).get_object())
@@ -197,11 +202,29 @@ def write_overlay(source, output, plans):
         page[name("Resources")] = resources
         matrix = " ".join(f"{value:.5f}" for value in geometry.matrix)
         commands = [f"q {matrix} cm"]
-        for p, next_item in zip(placements, [*placements[1:], None]):
+        head = defaultdict(list)
+        ends = set()
+        if tagger is not None:
+            runs, count = tagger.page(page, blocks.get(index, ()))
+            if count != len(placements):
+                raise RuntimeError("PDF structure does not cover restored text")
+            for run in runs:
+                head[run.start].append(run)
+                if run.start < run.end:
+                    ends.add(run.end - 1)
+        for position, (p, next_item) in enumerate(zip(placements, [*placements[1:], None])):
+            for run in head[position]:
+                commands.append(f"/{run.role} << /MCID {run.mcid} >> BDC")
+                if run.start == run.end:
+                    commands.append("EMC")
             space_after = bool(next_item and next_item.offset == p.offset + len(p.text) + 1
                                and next_item.bbox[0] >= p.bbox[2]
                                and min(p.bbox[3], next_item.bbox[3]) > max(p.bbox[1], next_item.bbox[1]))
             commands.append(command(p, geometry.size[1], glyph_ids, resource, space_after))
+            if position in ends:
+                commands.append("EMC")
+        for run in head[len(placements)]:
+            commands.append(f"/{run.role} << /MCID {run.mcid} >> BDC EMC")
         commands.append("Q")
         addition = writer._add_object(stream(("\n".join(commands) + "\n").encode("ascii")))
         contents = page.get("/Contents")
@@ -211,6 +234,8 @@ def write_overlay(source, output, plans):
         suffix = writer._add_object(stream(b"Q\n"))
         items = list(existing) if isinstance(existing, ArrayObject) else [page.raw_get("/Contents")] if existing is not None else []
         page[name("Contents")] = writer._add_object(ArrayObject([prefix, *items, suffix, addition]))
+    if tagger is not None:
+        tagger.finish()
     with output.open("wb") as handle:
         writer.write(handle)
     writer.close()

@@ -2,7 +2,7 @@
 name: somark-pdf-text-layer
 description: Add a searchable Unicode text layer to scanned or mixed PDFs with SoMark while preserving the original appearance. Accepts one PDF or a folder of PDFs and skips files with a usable, complete text layer. Use for scan OCR, searchable PDFs, and repeated-value source positioning.
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # PDF Text Layer Restoration
@@ -35,7 +35,7 @@ For text and table search highlights that should follow the scan, install Tesser
 ## Interpret the result
 
 - Original PDF objects and visual appearance are preserved. The script verifies page geometry, raster pixels, and extraction of the written Unicode.
-- Text and table values that match local OCR use measured positions. Unmatched ranges are labelled `block` in the report. Table HTML or Markdown contributes cell order. A PDF viewer may flatten cells when copying.
+- Text and table values that match local OCR use measured positions. Unmatched ranges are labelled `block` in the report. Table HTML or Markdown supplies rows and cells for PDF table tags, including headers, empty cells, and spans where encoded in the source. The position report also preserves the structured rows and cells. Clipboard formatting depends on the PDF viewer.
 - Formula blocks use searchable, linear Unicode. The report retains the source LaTeX, MathML, or ASCII for reuse and a formula's block box. Common inline LaTeX symbols are converted to Unicode for copying and searching. Symbol placement within display math is approximate.
 - Verified native pages stay intact. When existing extraction is corrupt, the new layer supplements the PDF. The original text objects can still affect copying in some readers. For signed PDFs that need new text, use an unsigned copy. Use an unencrypted PDF.
 - For repeated values, use the report's page number, block position and text offset for the specific occurrence, plus the corresponding range box. A text-only PDF viewer search will enumerate the matches. See [the report contract](references/position-report.md) for precise coordinates, indexing, and limitations.

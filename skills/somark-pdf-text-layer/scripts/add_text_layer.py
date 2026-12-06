@@ -35,7 +35,7 @@ from pypdf.errors import PdfReadError
 
 from alignment import LocalOCR, Placement, align, rough_lines
 from pdf_overlay import coordinate_size, from_page, image_for, write_overlay
-from somark_content import FIGURE_TYPES, FORMULA_TYPES, TEXT_TYPES, clean, content_regions, read_pages, sha256
+from somark_content import FIGURE_TYPES, FORMULA_TYPES, TEXT_TYPES, clean, content_regions, read_pages, sha256, table_layout
 from text_preflight import covers_block, inspect_page, read_text_layer, region_word_matches
 
 
@@ -113,7 +113,11 @@ def add_page(page, record, ocr, include_figures):
             continue
         reports.append(report)
         try:
-            rows = content_regions(block)
+            layout = table_layout(block) if table else None
+            if layout is not None:
+                report["table"] = {"columns": layout.columns,
+                                   "rows": [[asdict(cell) for cell in row] for row in layout.rows]}
+            rows = layout.text_rows if layout is not None else content_regions(block)
             box = normalized_bbox(block, geometry, scale)
         except ValueError as exc:
             report.update(status="skipped", reason=str(exc))
@@ -139,7 +143,7 @@ def add_page(page, record, ocr, include_figures):
             items = rough_lines(rows, box)
             report["formula_source"] = {"format": block.get("format"), "content": block.get("content")}
         else:
-            items = align(rows, box, glyphs, words, table=table)
+            items = align(rows, box, glyphs, words, table=table, layout=layout)
         if not items:
             report.update(status="skipped", bbox=box, reason="no recoverable image text")
             continue
@@ -206,7 +210,8 @@ def save_results(source, target, plans, report, report_data):
         if plans:
             directory = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix=".somark-", dir=target.parent)))
             pending = directory / target.name
-            write_overlay(source, pending, plans)
+            blocks = {p["page_num"]: p["blocks"] for p in report_data["pages"]}
+            write_overlay(source, pending, plans, blocks=blocks)
             verify(source, pending, plans)
             staged[target] = pending
         if report:
@@ -266,6 +271,7 @@ def convert(source, target, report, args, ocr):
                 report_pages.append({"page_num": number, "size": geometry.size, "blocks": blocks})
                 summary.update(b["status"] for b in blocks)
                 summary.update(p.precision for p in placements)
+                summary["structured_tables"] += sum(b["status"] == "added" and "table" in b for b in blocks)
             status, result_path = ("generated", target) if plans else ("no_text_added", None)
 
     if sha256(source) != original_hash:

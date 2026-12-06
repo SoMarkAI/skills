@@ -150,9 +150,23 @@ def paragraph_fallback(rows, box):
     return rough_lines([[line] for line in lines if line], box)
 
 
-def align(rows, box, glyphs, words, *, table=False):
+def table_placements(layout, box):
+    if not layout.columns:
+        return []
+    x0, y0, x1, y1 = box
+    cell_width, cell_height = (x1 - x0) / layout.columns, (y1 - y0) / len(layout.rows)
+    return [
+        Placement(cell.text, (
+            x0 + cell.column * cell_width, y0 + cell.row * cell_height,
+            x0 + (cell.column + cell.colspan) * cell_width, y0 + (cell.row + cell.rowspan) * cell_height,
+        ), "block", cell.offset)
+        for row in layout.rows for cell in row if cell.text
+    ]
+
+
+def align(rows, box, glyphs, words, *, table=False, layout=None):
     """Return source text in reading order with measured or estimated positions."""
-    rough = rough_lines(rows, box, grid=table)
+    rough = table_placements(layout, box) if layout else rough_lines(rows, box, grid=table)
     if not glyphs or not rough:
         return rough if table else paragraph_fallback(rows, box)
     target = []
