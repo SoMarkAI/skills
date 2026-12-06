@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import re
@@ -10,10 +9,11 @@ import subprocess
 import unicodedata
 from xml.etree.ElementTree import ParseError
 
-from pypdfium2 import raw
+from sopdf import Page, Rect
 
 from alignment import canonical
-from pdf_overlay import from_page, image_for
+from pdf_overlay import Geometry, from_page, image_for
+from page_objects import intersect, page_objects
 
 
 MOJIBAKE = re.compile(r"\(cid:\d+\)|Ã[\u0080-\u00bf]|Â[\u0080-\u00bf]|â[\u0080-\u009f€][^\s]|ï¿½|ðŸ")
@@ -21,15 +21,10 @@ USABLE = {"L", "N", "S"}
 
 
 @dataclass(frozen=True)
-class NativeGlyph:
-    char: str
-    x: float
-    y: float
-
-
-@dataclass
 class NativeLayer:
-    glyphs: list[NativeGlyph]
+    page: Page
+    geometry: Geometry
+    readable: int
     characters: int
     broken: int
     longest_broken_run: int
@@ -40,34 +35,22 @@ def is_broken(char):
 
 
 def read_text_layer(page, geometry):
-    glyphs = []
-    characters = broken = longest_run = run = 0
-    with closing(page.get_textpage()) as text:
-        for index in range(text.count_chars()):
-            if raw.FPDFText_IsGenerated(text.raw, index) > 0:
-                run = 0
-                continue
-            point = raw.FPDFText_GetUnicode(text.raw, index)
-            char = chr(point) if 0 < point <= 0x10FFFF else "\ufffd"
-            if char.isspace():
-                continue
-            characters += 1
-            if is_broken(char) or raw.FPDFText_HasUnicodeMapError(text.raw, index) > 0:
-                broken += 1
-                run += 1
-                longest_run = max(longest_run, run)
-                continue
-            run = 0
-            if unicodedata.category(char)[0] not in USABLE:
-                continue
-            left, top, right, bottom = geometry.to_display(text.get_charbox(index))
-            if right > left and bottom > top:
-                x, y = (left + right) / 2, (top + bottom) / 2
-                if 0 <= x <= geometry.size[0] and 0 <= y <= geometry.size[1]:
-                    glyphs.append(NativeGlyph(char, x, y))
-        # Includes PDFium-inserted spaces, so mojibake fragments do not span unrelated words.
-        broken += sum(len(m.group()) for m in MOJIBAKE.finditer(text.get_text_bounded()))
-    return NativeLayer(glyphs, characters, broken, longest_run)
+    text = page.get_text(rect=Rect(*geometry.bbox))
+    readable = characters = broken = longest_run = run = 0
+    for char in text:
+        if char.isspace():
+            continue
+        characters += 1
+        if is_broken(char):
+            broken += 1
+            run += 1
+            longest_run = max(longest_run, run)
+            continue
+        run = 0
+        if unicodedata.category(char)[0] in USABLE:
+            readable += 1
+    broken += sum(len(m.group()) for m in MOJIBAKE.finditer(text))
+    return NativeLayer(page, geometry, readable, characters, broken, longest_run)
 
 
 def compact(text):
@@ -75,8 +58,12 @@ def compact(text):
 
 
 def native_text(box, layer):
-    left, top, right, bottom = box
-    return compact("".join(g.char for g in layer.glyphs if left <= g.x <= right and top <= g.y <= bottom))
+    if not layer.readable:
+        return ""
+    bounds = intersect(layer.geometry.to_pdf(box), layer.geometry.bbox)
+    if not bounds:
+        return ""
+    return compact(layer.page.get_text(rect=Rect(*bounds)))
 
 
 def covers_block(box, layer, expected):
@@ -104,10 +91,10 @@ def region_word_matches(layer, word):
     )))
 
 
-def raster_regions(page, geometry, include_figures):
+def raster_regions(images, geometry, include_figures):
     width, height = geometry.size
-    for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE]):
-        left, top, right, bottom = geometry.to_display(obj.get_bounds())
+    for image_bounds in images:
+        left, top, right, bottom = geometry.to_display(image_bounds)
         left, top, right, bottom = max(0, left), max(0, top), min(width, right), min(height, bottom)
         if right <= left or bottom <= top:
             continue
@@ -118,25 +105,24 @@ def raster_regions(page, geometry, include_figures):
             yield (left, top, right, bottom), page_fraction
 
 
-def inspect_page(page, ocr, include_figures=False):
-    geometry = from_page(page)
+def inspect_page(page, pdf_page, ocr, include_figures=False):
+    geometry = from_page(pdf_page)
     layer = read_text_layer(page, geometry)
-    quality = {"characters": len(layer.glyphs), "unicode_alerts": layer.broken}
+    quality = {"characters": layer.readable, "unicode_alerts": layer.broken}
     if layer.broken and (layer.characters < 12 or layer.longest_broken_run >= 5
                          or layer.broken / max(1, layer.characters) > 0.025):
         return {"status": "needs_text", "reason": "unreadable_unicode", **quality}
-    if not layer.glyphs:
+    if not layer.readable:
         extrema = image_for(page, dpi=84).getextrema()
         if extrema[1] - extrema[0] <= 2:
             return {"status": "blank", **quality}
         return {"status": "needs_text", "reason": "no_usable_text", **quality}
 
-    regions = list(raster_regions(page, geometry, include_figures))
+    objects = page_objects(pdf_page, geometry.bbox)
+    regions = list(raster_regions(objects.images, geometry, include_figures))
     # Outlined lettering can coexist with a searchable page number or header.
-    if not regions and len(layer.glyphs) < 40:
-        path_count = sum(1 for _ in page.get_objects(filter=[raw.FPDF_PAGEOBJ_PATH]))
-        if path_count >= 20:
-            regions = [((0, 0, *geometry.size), 1.0)]
+    if not regions and layer.readable < 40 and objects.paths >= 20:
+        regions = [((0, 0, *geometry.size), 1.0)]
     if not regions:
         return {"status": "readable", **quality}
     if not ocr.binary:

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pypdf>=6.21,<7", "pypdfium2>=5.15,<6", "pillow>=10,<13", "fonttools>=4.60,<5", "pylatexenc==2.10"]
+# dependencies = ["pypdf>=6.21,<7", "sopdf>=0.2,<0.3", "pillow>=10,<13", "fonttools>=4.60,<5", "pylatexenc==2.10"]
 # ///
 """Offline regression tests for the shipped skill."""
 
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import pypdfium2 as pdfium
+import sopdf
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import NumberObject
 
@@ -20,9 +20,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from add_text_layer import add_page, run, verify
 from alignment import Glyph, LocalOCR, Placement, align
-from pdf_overlay import dictionary, from_page, name, stream, write_overlay
+from pdf_overlay import array, dictionary, from_page, name, stream, write_overlay
+from page_objects import page_objects
 from somark_content import content_regions, inline_text, read_pages, table_layout
-from text_preflight import inspect_page, read_text_layer
+from text_preflight import inspect_page
 
 
 class SkillTests(unittest.TestCase):
@@ -67,10 +68,9 @@ class SkillTests(unittest.TestCase):
                  "content": '<table><tr><th rowspan="2" scope="col">Measure</th>'
                             '<th colspan="2">Results</th></tr><tr><td></td><td>1321</td></tr></table>'},
             ]}
-            with pdfium.PdfDocument(source) as doc:
-                page = doc[0]
-                geo, placements, report = add_page(page, record, LocalOCR("eng", "block"), False)
-                page.close()
+            with sopdf.open(source) as doc:
+                geo = from_page(PdfReader(source).pages[0])
+                _, placements, report = add_page(doc[0], geo, record, LocalOCR("eng", "block"), False)
             plans = {0:(geo, placements)}
             write_overlay(source, first, plans, blocks={0: report})
             verify(source, first, plans)
@@ -140,28 +140,45 @@ class SkillTests(unittest.TestCase):
             writer.add_outline_item("Preserved bookmark", 0)
             with source.open("wb") as handle:
                 writer.write(handle)
-            doc = pdfium.PdfDocument(source)
-            expected = {}
-            for number in range(len(doc)):
-                page = doc[number]
-                geometry = from_page(page)
-                expected[number] = geometry, [Placement("例子 𠮷 λ≈3", (40,60,140,74), "block", 0)]
-                page.close()
-            doc.close()
+            source_pdf = PdfReader(source)
+            expected = {
+                index: (from_page(page), [Placement("例子 𠮷 λ≈3", (40,60,140,74), "block", 0)])
+                for index, page in enumerate(source_pdf.pages)
+            }
+            source_pdf.close()
             self.assertTrue(write_overlay(source, output, expected))
             verify(source, output, expected)
             self.assertTrue(output.read_bytes().startswith(source.read_bytes()))
-            pdf = pdfium.PdfDocument(output)
-            for number in range(len(pdf)):
-                page = pdf[number]
-                text = page.get_textpage()
-                self.assertIn("例子 𠮷 λ≈3", text.get_text_bounded())
-                glyphs = read_text_layer(page, from_page(page)).glyphs
-                self.assertTrue(glyphs and all(38 < g.x < 142 and 57 < g.y < 77 for g in glyphs))
-                text.close()
-                page.close()
-            pdf.close()
+            with sopdf.open(output) as pdf:
+                for number in range(len(pdf)):
+                    page = pdf[number]
+                    geometry = expected[number][0]
+                    restored = page.get_text(rect=sopdf.Rect(*geometry.to_pdf((38, 57, 142, 77))))
+                    self.assertIn("例子 𠮷 λ≈3", restored)
+                    hits = page.search("例子")
+                    self.assertTrue(hits)
+                    left, top, right, bottom = geometry.to_display(tuple(hits[0]))
+                    self.assertTrue(38 < left < right < 142 and 57 < top < bottom < 77)
             self.assertEqual(PdfReader(output).outline[0].title, "Preserved bookmark")
+
+    def test_image_inside_form_has_transformed_clipped_bounds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "form-with-image.pdf"
+            writer = PdfWriter()
+            page = writer.add_blank_page(width=200, height=180)
+            image = writer._add_object(stream(b"\0", Type=name("XObject"), Subtype=name("Image"),
+                                               Width=NumberObject(1), Height=NumberObject(1),
+                                               ColorSpace=name("DeviceGray"), BitsPerComponent=NumberObject(8)))
+            form = writer._add_object(stream(b"q 30 0 0 25 2 3 cm /Im Do Q",
+                                              Type=name("XObject"), Subtype=name("Form"),
+                                              BBox=array([0,0,22,25]), Matrix=array([1,0,0,1,10,7]),
+                                              Resources=dictionary(XObject=dictionary(Im=image))))
+            page[name("Resources")] = dictionary(XObject=dictionary(Fm=form))
+            page[name("Contents")] = writer._add_object(stream(b"q 2 0 0 2 40 20 cm /Fm Do Q"))
+            with path.open("wb") as file:
+                writer.write(file)
+            structure = PdfReader(path).pages[0]
+            self.assertEqual(page_objects(structure, from_page(structure).bbox).images, [(64,40,104,84)])
 
     def test_mixed_page_preserves_native_block_and_fills_other_region(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -173,17 +190,15 @@ class SkillTests(unittest.TestCase):
             page[name("Contents")] = writer._add_object(stream(b"BT /F1 12 Tf 20 145 Td (Native text) Tj ET"))
             with source.open("wb") as handle:
                 writer.write(handle)
-            doc = pdfium.PdfDocument(source)
-            page = doc[0]
             record = {"page_size":{"w":200,"h":180},"blocks":[
                 {"idx":1,"type":"text","bbox":[16,17,90,42],"content":"Native text"},
                 {"idx":2,"type":"text","bbox":[16,80,90,102],"content":"Scanned text"},
             ]}
-            _, items, report = add_page(page, record, LocalOCR("eng", "block"), False)
+            with sopdf.open(source) as doc:
+                geometry = from_page(PdfReader(source).pages[0])
+                _, items, report = add_page(doc[0], geometry, record, LocalOCR("eng", "block"), False)
             self.assertEqual([block["status"] for block in report], ["native", "added"])
             self.assertEqual([item.text for item in items], ["Scanned text"])
-            page.close()
-            doc.close()
 
 
 def fixture_pdf(path, *, pages=1, raster=False, words="Original text layer"):
@@ -254,10 +269,7 @@ class PreflightTests(unittest.TestCase):
             fixture_pdf(base / "c_partial.pdf", raster=True, words="Native header")
             blank = base / "hidden-original"
             fixture_pdf(blank, raster=True, words="")
-            with pdfium.PdfDocument(blank) as pdf:
-                page = pdf[0]
-                geometry = from_page(page)
-                page.close()
+            geometry = from_page(PdfReader(blank).pages[0])
             write_overlay(blank, base / "d_broken.pdf", {0:(geometry, [
                 Placement("������", (20,75,151,95), "block", 0),
             ])})
@@ -279,15 +291,15 @@ class PreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "scan-with-layer.pdf"
             fixture_pdf(source, raster=True, words="Searchable copy")
-            with pdfium.PdfDocument(source) as pdf:
+            with sopdf.open(source) as pdf:
                 page = pdf[0]
+                structure = PdfReader(source).pages[0]
                 words = [Glyph("Searchable", (20, 27, 83, 37), 0, 96), Glyph("copy", (84, 27, 122, 37), 0, 96)]
                 ocr = SimpleNamespace(binary=True, scan=lambda *a, **kw: ([], words))
-                self.assertEqual(inspect_page(page, ocr)["status"], "readable")
+                self.assertEqual(inspect_page(page, structure, ocr)["status"], "readable")
                 words.append(Glyph("Missing", (25, 87, 85, 97), 1, 99))
                 words.append(Glyph("paragraph", (89, 87, 161, 97), 1, 99))
-                self.assertEqual(inspect_page(page, ocr)["reason"], "image_text_not_covered")
-                page.close()
+                self.assertEqual(inspect_page(page, structure, ocr)["reason"], "image_text_not_covered")
 
 
 if __name__ == "__main__":

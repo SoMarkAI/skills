@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #   "pypdf>=6.21,<7",
-#   "pypdfium2>=5.15,<6",
+#   "sopdf>=0.2,<0.3",
 #   "pillow>=10,<13",
 #   "fonttools>=4.60,<5",
 #   "pylatexenc==2.10",
@@ -29,7 +29,7 @@ import sys
 import tempfile
 from xml.etree.ElementTree import ParseError
 
-import pypdfium2 as pdfium
+import sopdf
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
@@ -62,19 +62,15 @@ def parse_source(source):
     return response.json_output
 
 
-def source_info(path):
-    source = PdfReader(path)
-    try:
-        if source.is_encrypted:
-            raise ValueError("Encrypted PDF inputs are unsupported")
-        pages = len(source.pages)
-        if not pages:
-            raise ValueError("The PDF has no pages")
-        signed = any(field.get("/FT") == "/Sig" and field.get("/V") is not None
-                     for field in (source.get_fields() or {}).values())
-        return pages, signed
-    finally:
-        source.close()
+def source_info(source):
+    if source.is_encrypted:
+        raise ValueError("Encrypted PDF inputs are unsupported")
+    pages = len(source.pages)
+    if not pages:
+        raise ValueError("The PDF has no pages")
+    signed = any(field.get("/FT") == "/Sig" and field.get("/V") is not None
+                 for field in (source.get_fields() or {}).values())
+    return pages, signed
 
 
 def normalized_bbox(block, geometry, somark_size):
@@ -97,8 +93,7 @@ def figure_words(words):
     return items
 
 
-def add_page(page, record, ocr, include_figures):
-    geometry = from_page(page)
+def add_page(page, geometry, record, ocr, include_figures):
     scale = coordinate_size(record, geometry)
     native = read_text_layer(page, geometry)
     placements, reports = [], []
@@ -154,29 +149,21 @@ def add_page(page, record, ocr, include_figures):
 
 
 def verify(source, output, plans):
-    rendered_source, rendered_output = pdfium.PdfDocument(source), pdfium.PdfDocument(output)
-    writer_check = PdfReader(output)
-    try:
-        if len(rendered_source) != len(rendered_output):
+    with sopdf.open(source) as before, sopdf.open(output) as after, \
+            closing(PdfReader(source)) as original_structure, closing(PdfReader(output)) as written_structure:
+        if len(before) != len(after):
             raise RuntimeError("PDF page count changed")
-        for number in range(len(rendered_source)):
-            a, b = rendered_source[number], rendered_output[number]
-            try:
-                if from_page(a) != from_page(b) or image_for(a, rgb=True, dpi=144).tobytes() != image_for(b, rgb=True, dpi=144).tobytes():
-                    raise RuntimeError(f"Page {number + 1} changed its appearance or geometry")
-                if number in plans:
-                    expected = "".join(item.text for item in plans[number][1])
-                    extracted = writer_check.pages[number].extract_text() or ""
-                    strip_spaces = lambda value: "".join(value.split())
-                    if not strip_spaces(extracted).endswith(strip_spaces(expected)):
-                        raise RuntimeError(f"Page {number + 1} failed Unicode text verification")
-            finally:
-                a.close()
-                b.close()
-    finally:
-        rendered_source.close()
-        rendered_output.close()
-        writer_check.close()
+        for number in range(len(before)):
+            if from_page(original_structure.pages[number]) != from_page(written_structure.pages[number]):
+                raise RuntimeError(f"Page {number + 1} changed its geometry")
+            a, b = image_for(before[number], rgb=True, dpi=144), image_for(after[number], rgb=True, dpi=144)
+            if a.size != b.size or a.tobytes() != b.tobytes():
+                raise RuntimeError(f"Page {number + 1} changed its appearance")
+            if number in plans:
+                expected = "".join(item.text for item in plans[number][1])
+                extracted = written_structure.pages[number].extract_text() or ""
+                if not "".join(extracted.split()).endswith("".join(expected.split())):
+                    raise RuntimeError(f"Page {number + 1} failed Unicode text verification")
 
 
 def publish(pending, target):
@@ -237,42 +224,43 @@ def convert(source, target, report, args, ocr):
         check_output(report)
         if target == report:
             raise ValueError("Report and PDF must use different paths")
-    num_pages, signed = source_info(source)
     original_hash = sha256(source)
     checks, report_pages = [], []
     plans = {}
     summary = Counter()
     used_somark = False
-    with pdfium.PdfDocument(source) as rendered:
-        for number in range(num_pages):
-            with closing(rendered[number]) as page:
-                checks.append({"page_num": number, **inspect_page(page, ocr, args.image_ocr)})
+    with closing(PdfReader(source)) as structure:
+        num_pages, signed = source_info(structure)
+        with sopdf.open(source) as rendered:
+            for number in range(num_pages):
+                result = inspect_page(rendered[number], structure.pages[number], ocr, args.image_ocr)
+                checks.append({"page_num": number, **result})
 
-        if not args.force_parse and all(check["status"] != "needs_text" for check in checks):
-            status, result_path = "already_searchable", source
-        else:
-            if signed:
-                raise ValueError("Adding a text layer changes the signed revision. Supply an unsigned copy")
-            check_output(target)
-            if (args.geometry == "ocr" or args.image_ocr) and not ocr.binary:
-                raise ValueError(f"Local OCR is required: {ocr.note}")
-            used_somark = args.json is None
-            payload = parse_source(source) if used_somark else json.loads(args.json.read_text(encoding="utf-8-sig"))
-            records = read_pages(payload, source, num_pages, original_hash)
-            for check in checks:
-                number = check["page_num"]
-                with closing(rendered[number]) as page:
+            if not args.force_parse and all(check["status"] != "needs_text" for check in checks):
+                status, result_path = "already_searchable", source
+            else:
+                if signed:
+                    raise ValueError("Adding a text layer changes the signed revision. Supply an unsigned copy")
+                check_output(target)
+                if (args.geometry == "ocr" or args.image_ocr) and not ocr.binary:
+                    raise ValueError(f"Local OCR is required: {ocr.note}")
+                used_somark = args.json is None
+                payload = parse_source(source) if used_somark else json.loads(args.json.read_text(encoding="utf-8-sig"))
+                records = read_pages(payload, source, num_pages, original_hash)
+                for check in checks:
+                    number = check["page_num"]
+                    geometry = from_page(structure.pages[number])
                     if check["status"] == "blank" or (check["status"] == "readable" and not args.force_parse):
-                        geometry, placements, blocks = from_page(page), [], []
+                        placements, blocks = [], []
                     else:
-                        geometry, placements, blocks = add_page(page, records[number], ocr, args.image_ocr)
-                if placements:
-                    plans[number] = geometry, placements
-                report_pages.append({"page_num": number, "size": geometry.size, "blocks": blocks})
-                summary.update(b["status"] for b in blocks)
-                summary.update(p.precision for p in placements)
-                summary["structured_tables"] += sum(b["status"] == "added" and "table" in b for b in blocks)
-            status, result_path = ("generated", target) if plans else ("no_text_added", None)
+                        _, placements, blocks = add_page(rendered[number], geometry, records[number], ocr, args.image_ocr)
+                    if placements:
+                        plans[number] = geometry, placements
+                    report_pages.append({"page_num": number, "size": geometry.size, "blocks": blocks})
+                    summary.update(b["status"] for b in blocks)
+                    summary.update(p.precision for p in placements)
+                    summary["structured_tables"] += sum(b["status"] == "added" and "table" in b for b in blocks)
+                status, result_path = ("generated", target) if plans else ("no_text_added", None)
 
     if sha256(source) != original_hash:
         raise RuntimeError("Source PDF changed during processing. Run again with a stable file")
@@ -292,7 +280,7 @@ def convert(source, target, report, args, ocr):
     }
 
 
-EXPECTED_ERRORS = (OSError, ValueError, RuntimeError, PdfReadError, pdfium.PdfiumError)
+EXPECTED_ERRORS = (OSError, ValueError, RuntimeError, PdfReadError)
 
 
 def error_message(exc):

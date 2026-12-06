@@ -2,7 +2,7 @@
 name: somark-pdf-text-layer
 description: Add a searchable Unicode text layer to scanned or mixed PDFs with SoMark while preserving the original appearance. Accepts one PDF or a folder of PDFs and skips files with a usable, complete text layer. Use for scan OCR, searchable PDFs, and repeated-value source positioning.
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
 ---
 
 # PDF Text Layer Restoration
@@ -11,7 +11,7 @@ Create a searchable copy only when the input needs a text layer. Accept a single
 
 ## Run
 
-Use Python 3.10+ with uv or install the packages declared in the script.
+Use Python 3.10+ with uv or install the packages declared in the script. Page rendering and text extraction use the public [SoPDF](https://github.com/SoMarkAI/SoPDF) API. Its package includes its own rendering dependencies.
 
 Resolve `scripts/add_text_layer.py` relative to this skill directory. The command works with an existing JSON online or offline.
 

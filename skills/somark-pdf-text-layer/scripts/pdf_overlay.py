@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import unicodedata
 
 from fontTools.fontBuilder import FontBuilder
+from PIL import Image
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from pypdf import PdfWriter
 from pypdf.generic import (
@@ -16,6 +17,7 @@ from pypdf.generic import (
 )
 
 from alignment import Box, Placement
+from page_objects import intersect
 
 
 def dictionary(**values):
@@ -67,6 +69,14 @@ class Geometry:
             270: (t - y1, r - x1, t - y0, r - x0),
         }[self.rotation]
 
+    def to_pdf(self, box):
+        a, b, c, d, e, f = self.matrix
+        height = self.size[1]
+        points = [(a*x + c*(height-y) + e, b*x + d*(height-y) + f)
+                  for x in (box[0], box[2]) for y in (box[1], box[3])]
+        return (min(x for x, _ in points), min(y for _, y in points),
+                max(x for x, _ in points), max(y for _, y in points))
+
     def from_somark(self, size, box):
         sx, sy = self.size[0] / size[0], self.size[1] / size[1]
         values = [v * (sx, sy)[i % 2] for i, v in enumerate(box)]
@@ -78,15 +88,14 @@ class Geometry:
 
 
 def from_page(page):
-    return Geometry(tuple(page.get_bbox()), page.get_rotation())
+    media = tuple(map(float, page.mediabox))
+    crop = tuple(map(float, page.cropbox))
+    return Geometry(intersect(media, crop) or media, page.rotation % 360)
 
 
 def image_for(page, rgb=False, dpi=300):
-    bitmap = page.render(scale=dpi / 72, grayscale=not rgb)
-    try:
-        return bitmap.to_pil().copy()
-    finally:
-        bitmap.close()
+    with Image.open(BytesIO(page.render(dpi=dpi))) as image:
+        return image.convert("RGB" if rgb else "L")
 
 
 def width(codepoint):
