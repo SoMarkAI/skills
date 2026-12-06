@@ -16,7 +16,7 @@ import sopdf
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import NumberObject
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "somark-pdf-text-layer" / "scripts"))
 
 from add_text_layer import add_page, run, verify
 from alignment import Glyph, LocalOCR, Placement, align

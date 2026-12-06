@@ -53,7 +53,6 @@ def parse_source(source):
             task = client.parser.create(str(source), formats=["json"],
                                         element_formats={"image": "none", "formula": "latex", "table": "html"},
                                         extract_config=features)
-            print(f"SoMark task submitted: {task.id}", file=sys.stderr, flush=True)
             response = task.wait(timeout=1800)
     except SoMarkError as exc:
         raise ValueError(f"SoMark parsing failed: {exc}") from exc

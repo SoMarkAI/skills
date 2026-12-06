@@ -20,7 +20,7 @@ uv run --script scripts/add_text_layer.py source.pdf source.json \
   -o source.searchable.pdf --report source.positions.json
 ```
 
-Omit `source.json` to let the script parse the PDF only if preflight requires it. The SDK respects `SOMARK_BASE_URL`. If a file needs remote parsing and the key is missing, direct the user to set `SOMARK_API_KEY` locally. The script reads no remote images referenced in the JSON.
+Omit `source.json` to let the script parse the PDF only if preflight requires it. The SDK respects `SOMARK_BASE_URL`. If remote parsing needs a key, ask the user to set `SOMARK_API_KEY` in their local environment. The script reads no remote images referenced in the JSON.
 
 For a folder, pass the folder path and optionally an output folder:
 
@@ -40,4 +40,6 @@ For text and table search highlights that should follow the scan, install Tesser
 - Verified native pages stay intact. When existing extraction is corrupt, the new layer supplements the PDF. The original text objects can still affect copying in some readers. For signed PDFs that need new text, use an unsigned copy. Use an unencrypted PDF.
 - For repeated values, use the report's page number, block position and text offset for the specific occurrence, plus the corresponding range box. A text-only PDF viewer search will enumerate the matches. See [the report contract](references/position-report.md) for precise coordinates, indexing, and limitations.
 
-Return the output PDF and the requested report. Mention any blocks skipped or left at approximate positioning. When none needed a new layer, point to the original and explain the result.
+## Reply
+
+Use the user's language. Link to the output PDF and any requested report. When the existing layer passes, link to the original PDF and say it was reused. For a batch, link to the manifest and summarize the file counts by outcome. Mention skipped content or approximate positioning when it affects the request. If processing fails, give the reason and a concrete next step. Keep raw OCR text, CLI JSON, and service diagnostics out of the reply unless the user requests them. Never ask the user to paste credentials into chat.
