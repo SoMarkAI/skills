@@ -1,0 +1,4 @@
+interface:
+  display_name: "PDF Text Layer Restoration"
+  short_description: "Restore a searchable text layer to scanned PDFs"
+  default_prompt: "Use $somark-pdf-text-layer to restore searchable text to this PDF or folder of PDFs."
