@@ -2,7 +2,7 @@
 name: somark-pdf-text-layer
 description: Add a searchable Unicode text layer to scanned or mixed PDFs with SoMark while preserving the original appearance. Accepts one PDF or a folder of PDFs and skips files with a usable, complete text layer. Use for scan OCR, searchable PDFs, and repeated-value source positioning.
 metadata:
-  version: "1.2.1"
+  version: "1.2.2"
 ---
 
 # PDF Text Layer Restoration
@@ -20,7 +20,9 @@ uv run --script scripts/add_text_layer.py source.pdf source.json \
   -o source.searchable.pdf --report source.positions.json
 ```
 
-Omit `source.json` to let the script parse the PDF only if preflight requires it. The SDK respects `SOMARK_BASE_URL`. If remote parsing needs a key, ask the user to set `SOMARK_API_KEY` in their local environment. The script reads no remote images referenced in the JSON.
+When new parsing is needed, use the separately installed official [somark-document-parser Skill](https://github.com/SoMarkAI/skills/tree/main/skills/somark-document-parser). The restoration script delegates once per source to that Skill's `somark_parser.py`, requesting JSON with cross-page merging disabled, HTML tables, and LaTeX formulas. It uses the official parser's `SOMARK_API_KEY` and `SOMARK_BASE_URL` settings.
+
+Install the two Skills alongside each other, or resolve the installed parser's path and pass `--parser-script /path/to/somark-document-parser/somark_parser.py`. The parser is needed only for files that require new parsing. Paths to an existing valid JSON continue to work locally. Omit `source.json` to use the parser only if preflight requires it.
 
 For a folder, pass the folder path and optionally an output folder:
 

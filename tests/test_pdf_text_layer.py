@@ -18,7 +18,7 @@ from pypdf.generic import NumberObject
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "somark-pdf-text-layer" / "scripts"))
 
-from add_text_layer import add_page, run, verify
+from add_text_layer import add_page, parse_source, run, verify
 from alignment import Glyph, LocalOCR, Placement, align
 from pdf_overlay import array, dictionary, from_page, name, stream, write_overlay
 from page_objects import page_objects
@@ -120,6 +120,38 @@ class SkillTests(unittest.TestCase):
         words = [Glyph("500", (24,5,35,12),0)]
         hits = align([[text]], (0,0,100,20), glyphs, words)
         self.assertEqual([hit.precision for hit in hits if hit.text.startswith("500")][-1], "block")
+
+    def test_official_parser_cli_preserves_page_and_content_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parser_script = root / "somark_parser.py"
+            parser_script.touch()
+            source = root / "results_index.pdf"
+            source.write_bytes(b"original PDF")
+            wrapped = {"data": {"result": {"outputs": {"json": records()}}}}
+
+            def invoke(command, **options):
+                self.assertEqual(command[:2], [sys.executable, str(parser_script.resolve())])
+                parser_input = Path(command[command.index("-f") + 1])
+                self.assertEqual(parser_input.read_bytes(), source.read_bytes())
+                self.assertNotEqual(parser_input.stem, "results_index")
+                self.assertEqual(json.loads(command[command.index("--output-formats") + 1]), ["json"])
+                elements = json.loads(command[command.index("--element-formats") + 1])
+                self.assertEqual(elements, {"image": "none", "formula": "latex", "table": "html"})
+                features = json.loads(command[command.index("--feature-config") + 1])
+                self.assertFalse(features["enable_text_cross_page"])
+                self.assertFalse(features["enable_table_cross_page"])
+                self.assertTrue(features["keep_header_footer"])
+                output = Path(command[command.index("-o") + 1])
+                output.mkdir()
+                (output / "results_index.json").write_text("{}", encoding="utf-8")
+                (output / f"{parser_input.stem}.json").write_text(json.dumps(wrapped), encoding="utf-8")
+                return SimpleNamespace(returncode=0)
+
+            with patch.dict("os.environ", {"SOMARK_API_KEY": "test-key"}), \
+                    patch("add_text_layer.subprocess.run", side_effect=invoke) as parser:
+                self.assertEqual(parse_source(source, parser_script), wrapped)
+            parser.assert_called_once()
 
     def test_wrapped_json_checks_identity(self):
         sample = {"data":{"result":{"source_sha256":"abc",
@@ -227,7 +259,7 @@ def fixture_pdf(path, *, pages=1, raster=False, words="Original text layer"):
 
 def arguments(path, **overrides):
     defaults = dict(source=path, json=None, output=None, report=None, geometry="block", ocr_lang="eng",
-                    image_ocr=False, force_parse=False)
+                    image_ocr=False, force_parse=False, parser_script=None)
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
 
