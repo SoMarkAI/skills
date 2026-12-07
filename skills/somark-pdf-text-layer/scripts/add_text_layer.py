@@ -7,7 +7,7 @@
 #   "pillow>=10,<13",
 #   "fonttools>=4.60,<5",
 #   "pylatexenc==2.10",
-#   "somark==0.1.0",
+#   "aiohttp>=3.9,<4",
 # ]
 # ///
 """Add a searchable Unicode text layer to a PDF using public SoMark data."""
@@ -39,26 +39,49 @@ from somark_content import FIGURE_TYPES, FORMULA_TYPES, TEXT_TYPES, clean, conte
 from text_preflight import covers_block, inspect_page, read_text_layer, region_word_matches
 
 
-def parse_source(source):
+def parse_source(source, parser_script):
     if not os.environ.get("SOMARK_API_KEY"):
         raise ValueError("Set SOMARK_API_KEY locally, or provide a matching SoMark JSON file")
-    from somark import SoMark, SoMarkError
+    if parser_script is None:
+        skills_dir = Path(__file__).resolve().parents[2]
+        parser_script = skills_dir / "somark-document-parser" / "somark_parser.py"
+    if not parser_script.is_file():
+        raise ValueError(
+            "Install the official somark-document-parser Skill alongside this Skill, "
+            "or pass its somark_parser.py path with --parser-script"
+        )
+
+    elements = {"image": "none", "formula": "latex", "table": "html"}
     features = {
         "enable_text_cross_page": False, "enable_table_cross_page": False,
         "enable_inline_image": False, "enable_table_image": False,
         "enable_image_understanding": False, "keep_header_footer": True,
     }
-    try:
-        with SoMark(max_retries=0, timeout=120) as client:
-            task = client.parser.create(str(source), formats=["json"],
-                                        element_formats={"image": "none", "formula": "latex", "table": "html"},
-                                        extract_config=features)
-            response = task.wait(timeout=1800)
-    except SoMarkError as exc:
-        raise ValueError(f"SoMark parsing failed: {exc}") from exc
-    if not response.json_output:
-        raise ValueError("SoMark completed without JSON output")
-    return response.json_output
+    with tempfile.TemporaryDirectory(prefix="somark-pdf-parser-") as directory:
+        output = Path(directory) / "output"
+        parser_input = source
+        if source.stem.casefold() == "results_index":
+            # The official parser uses this stem for its own run index.
+            parser_input = Path(directory) / "source.pdf"
+            shutil.copyfile(source, parser_input)
+        command = [
+            sys.executable, str(parser_script.resolve()),
+            "-f", str(parser_input), "-o", str(output),
+            "--output-formats", '["json"]',
+            "--element-formats", json.dumps(elements),
+            "--feature-config", json.dumps(features),
+        ]
+        try:
+            result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=2100, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("The SoMark parser timed out while processing this PDF") from exc
+        if result.returncode:
+            raise ValueError("SoMark parsing failed. Check the API key, regional API address, and input PDF")
+        parsed = output / f"{parser_input.stem}.json"
+        if not parsed.is_file():
+            raise ValueError("The SoMark parser completed without JSON output")
+        return json.loads(parsed.read_text(encoding="utf-8-sig"))
 
 
 def source_info(source):
@@ -244,7 +267,8 @@ def convert(source, target, report, args, ocr):
                 if (args.geometry == "ocr" or args.image_ocr) and not ocr.binary:
                     raise ValueError(f"Local OCR is required: {ocr.note}")
                 used_somark = args.json is None
-                payload = parse_source(source) if used_somark else json.loads(args.json.read_text(encoding="utf-8-sig"))
+                payload = (parse_source(source, args.parser_script) if used_somark
+                           else json.loads(args.json.read_text(encoding="utf-8-sig")))
                 records = read_pages(payload, source, num_pages, original_hash)
                 for check in checks:
                     number = check["page_num"]
@@ -347,6 +371,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Original PDF or a folder of PDFs")
     parser.add_argument("json", type=Path, nargs="?", help="Existing SoMark JSON for this PDF")
+    parser.add_argument("--parser-script", type=Path,
+                        help="Path to somark_parser.py from the installed somark-document-parser Skill")
     parser.add_argument("-o", "--output", type=Path, help="New PDF for a single file, or output directory for a batch")
     parser.add_argument("--report", type=Path, help="Position report for one PDF, or batch manifest path")
     parser.add_argument("--geometry", choices=["auto", "ocr", "block"], default="auto",
