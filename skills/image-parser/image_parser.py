@@ -1,12 +1,14 @@
 import argparse
 import json
 import mimetypes
-import os
+import time
 import urllib.error
-import urllib.request
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any
+
+import somark_auth
 
 SUPPORTED_IMAGE_EXTENSIONS = {
     ".png",
@@ -106,7 +108,7 @@ def parse_args() -> argparse.Namespace:
         "--api-key",
         type=str,
         default="",
-        help="SoMark API key [NOT RECOMMENDED: exposes key in process list and shell history; prefer SOMARK_API_KEY env var]",
+        help="SoMark API key [NOT RECOMMENDED: exposes key in process list and shell history; prefer somark_auth.py login]",
     )
     parser.add_argument(
         "--retries",
@@ -196,21 +198,17 @@ def resolve_input_and_images(args: argparse.Namespace) -> tuple[Path, list[Path]
     return input_path, images
 
 
-def resolve_api_key(args: argparse.Namespace) -> str:
-    return args.api_key or os.environ.get("SOMARK_API_KEY") or ""
-
-
 def is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def build_multipart_data(
     file_path: Path,
-    api_key: str,
+    credential: dict[str, str],
     output_formats: list[str],
     element_formats: dict[str, str],
     feature_config: dict[str, bool],
-) -> tuple[str, bytes]:
+) -> tuple[bytes, str]:
     boundary = f"somark-{uuid.uuid4().hex}"
     body = bytearray()
 
@@ -227,7 +225,8 @@ def build_multipart_data(
     for output_format in output_formats:
         add_text_field("output_formats", output_format)
 
-    add_text_field("api_key", api_key)
+    for name, value in credential.items():
+        add_text_field(name, value)
     add_text_field("element_formats", json.dumps(element_formats, ensure_ascii=False))
     add_text_field("feature_config", json.dumps(feature_config, ensure_ascii=False))
 
@@ -244,53 +243,96 @@ def build_multipart_data(
     body.extend(b"\r\n")
     body.extend(f"--{boundary}--\r\n".encode("utf-8"))
 
-    return boundary, bytes(body)
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+def decode_response(payload: bytes) -> dict[str, Any]:
+    try:
+        response = json.loads(payload.decode("utf-8"))
+    except ValueError as error:
+        raise RuntimeError("SoMark 响应不是合法 JSON") from error
+    if not isinstance(response, dict):
+        raise RuntimeError("SoMark 响应不是 JSON 对象")
+    return response
+
+
+def http_error(error: urllib.error.HTTPError) -> RuntimeError:
+    detail = error.read().decode("utf-8", errors="replace")
+    return RuntimeError(f"SoMark HTTP错误: {error.code} {error.reason}; body={detail}")
 
 
 def call_somark_sync(
     file_path: Path,
     timeout: int,
-    api_key: str,
+    somark: somark_auth.Connection,
     output_formats: list[str],
     element_formats: dict[str, str],
     feature_config: dict[str, bool],
     retries: int = 0,
-    sync_url: str = "",
 ) -> dict[str, Any]:
-    if not api_key:
-        raise EnvironmentError("请先配置环境变量 SOMARK_API_KEY")
+    # 同一张图片的所有重试共用一个幂等键，重试不会重复建任务。
+    idempotency_key = str(uuid.uuid4())
 
-    for attempt in range(retries + 1):
-        boundary, body = build_multipart_data(
+    def build_body(credential: dict[str, str]) -> tuple[bytes, str]:
+        return build_multipart_data(
             file_path=file_path,
-            api_key=api_key,
+            credential=credential,
             output_formats=output_formats,
             element_formats=element_formats,
             feature_config=feature_config,
         )
-        req = urllib.request.Request(sync_url, data=body, method="POST")
-        req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
-        req.add_header("Accept", "application/json")
 
+    for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = resp.read().decode("utf-8")
+            payload = somark.request("/parse/sync", build_body, timeout, idempotency_key)
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")
-            raise RuntimeError(
-                f"SoMark HTTP错误: {error.code} {error.reason}; body={detail}"
-            ) from error
+            raise http_error(error) from error
         except urllib.error.URLError as error:
             if attempt < retries:
                 continue
             raise RuntimeError(f"SoMark 请求失败: {error.reason}") from error
-
-        try:
-            return json.loads(payload)
-        except json.JSONDecodeError as error:
-            raise RuntimeError("SoMark 响应不是合法 JSON") from error
+        return wait_for_result(somark, decode_response(payload), timeout)
 
     raise RuntimeError("SoMark 请求失败: 超出重试次数")
+
+
+def unfinished_task_id(response: dict[str, Any]) -> str | None:
+    """重试可能命中首次请求已建的任务，此时接口立即返回任务快照而不等结果。返回要继续等待的任务。"""
+    data = response.get("data")
+    if not isinstance(data, dict) or data.get("result") is not None:
+        return None
+    task_id = data.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    status = str(data.get("status") or "").strip().lower()
+    if status == "failed":
+        raise RuntimeError(f"SoMark 解析失败: task_id={task_id}")
+    return task_id if status in {"waiting", "queuing", "processing", "converting", "success"} else None
+
+
+def wait_for_result(
+    somark: somark_auth.Connection, response: dict[str, Any], timeout: int, interval: float = 2.0
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        task_id = unfinished_task_id(response)
+        if task_id is None:
+            return response
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"SoMark 解析超时: task_id={task_id}")
+        time.sleep(interval)
+
+        def build_body(credential: dict[str, str]) -> tuple[bytes, str]:
+            form = urllib.parse.urlencode({**credential, "task_id": task_id})
+            return form.encode("utf-8"), "application/x-www-form-urlencoded"
+
+        try:
+            response = decode_response(somark.request("/parse/async_check", build_body, timeout))
+        except urllib.error.HTTPError as error:
+            if error.code != 429 and error.code < 500:
+                raise http_error(error) from error
+        except (urllib.error.URLError, somark_auth.TemporaryError):
+            pass  # 暂时性错误，下一轮再查。
 
 
 def normalize_bbox(raw_bbox: Any) -> list[float] | None:
@@ -416,12 +458,7 @@ def dedupe_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def main() -> None:
     args = parse_args()
     input_path, images = resolve_input_and_images(args)
-    api_key = resolve_api_key(args)
-
-    base_url = (args.base_url or os.environ.get("SOMARK_BASE_URL", "https://somark.cn/api/v1")).rstrip("/")
-    if not base_url:
-        raise ValueError("SoMark API base URL 不能为空")
-    sync_url = f"{base_url}/parse/sync"
+    somark = somark_auth.connect_or_exit(args.base_url, args.api_key)
 
     output_formats = [output_format.strip() for output_format in args.output_formats]
     if not output_formats:
@@ -468,12 +505,11 @@ def main() -> None:
         response = call_somark_sync(
             file_path=image_path,
             timeout=args.timeout,
-            api_key=api_key,
+            somark=somark,
             output_formats=output_formats,
             element_formats=element_formats,
             feature_config=feature_config,
             retries=args.retries,
-            sync_url=sync_url,
         )
 
         raw_json, text_bbox, markdown = build_outputs(
@@ -535,7 +571,7 @@ def main() -> None:
     index = {
         "input": str(input_path),
         "output_dir": str(output_dir),
-        "base_url": base_url,
+        "base_url": somark.base_url,
         "results": summary,
     }
     index_path = output_dir / "results_index.json"
@@ -548,4 +584,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with somark_auth.exit_on_error():
+        main()

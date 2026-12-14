@@ -21,11 +21,11 @@ skills/
   pitch-screener/                  # VC/angel pre-meeting investment memo (deck parse + web background research)
 ```
 
-Each skill has three files: `SKILL.md` (frontmatter with name/description/metadata + usage instructions), `_meta.json` (slug + version), and a Python script.
+Each skill has `SKILL.md` (frontmatter with name/description/metadata + usage instructions), `_meta.json` (slug + version), a Python script, and `somark_auth.py` (login and API requests, the same file in every skill that calls the API).
 
 ## Key Architecture Differences Between Skills
 
-- **image-parser** uses the **sync** SoMark endpoint (`/parse/sync`) and stdlib-only (`urllib`). No external dependencies.
+- **image-parser** uses the **sync** SoMark endpoint (`/parse/sync`) and stdlib-only (`urllib`). No external dependencies except `keyring` for the login.
 - All other skills use the **async** SoMark endpoint (`/parse/async` + `/parse/async_check` polling) and require `aiohttp`.
 - **pitch-screener** additionally uses web search (via available MCP tools) for background research after parsing.
 
@@ -66,10 +66,21 @@ python skills/somark-document-parser/somark_parser.py -d <dir_path> -o <output_d
 python skills/tender-analyzer/tender_analyzer.py -f <tender_file> -o <output_dir> --output-formats '["markdown", "json"]' --element-formats '{"image": "url", "formula": "latex", "table": "html", "cs": "image"}' --feature-config '{"enable_text_cross_page": false, "enable_table_cross_page": false, "enable_title_level_recognition": false, "enable_inline_image": true, "enable_table_image": true, "enable_image_understanding": true, "keep_header_footer": false}'
 ```
 
-Both scripts require the `SOMARK_API_KEY` environment variable.
+The scripts need a SoMark login (`python skills/somark-document-parser/somark_auth.py login`) or the `SOMARK_API_KEY` environment variable. They exit with code 3 when there is neither.
+
+## Login and API requests
+
+`somark_auth.py` holds the browser login (the same flow as `somark login` in the SoMark CLI) and sends every API request. Skills are installed one by one, so each has a copy:
+
+- Edit only `skills/somark-document-parser/somark_auth.py`, then run `python scripts/sync_auth.py`. `python scripts/sync_auth.py --check` and the tests fail when a copy differs.
+- Tokens live only in the system credential store. Never write one to a file, a log, an environment variable or an argument, and never add a plaintext fallback.
+- A request carries one credential: a Bearer token or the `api_key` form field. Send requests through `Connection.post` (aiohttp) or `Connection.request` (urllib) instead of calling the API directly.
+- The token goes only to the API address that the login returned, and redirects are not followed.
+
+Tests: `python -m unittest discover tests` (needs `aiohttp` and the dependencies of somark-pdf-text-layer).
 
 ## Conventions
 
-- SKILL.md frontmatter uses the `metadata.openclaw` schema: emoji, `requires.env`, and `primaryEnv`.
-- Error messages and CLI output in the Python scripts are in Chinese.
+- SKILL.md frontmatter uses the `metadata.openclaw` schema: emoji, `requires.anyBins`, and `primaryEnv`. Do not add `requires.env: SOMARK_API_KEY`: it would hide the skill from users who log in.
+- Error messages and CLI output in the Python scripts are in Chinese. `somark_auth.py` follows the language of the machine, like the SoMark CLI.
 - The skill name in SKILL.md frontmatter must match the directory name (e.g., `name: image-parser` for `skills/image-parser/`).

@@ -2,12 +2,13 @@ import argparse
 import asyncio
 import difflib
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
 
 import aiohttp
+
+import somark_auth
 
 
 SUPPORTED_OUTPUT_FORMATS = {"markdown", "json"}
@@ -161,29 +162,23 @@ def resolve_file(path_str: str) -> Path:
 
 async def submit_task(
     session: aiohttp.ClientSession,
+    somark: somark_auth.Connection,
     file_path: Path,
-    api_key: str,
     output_formats: list[str],
     element_formats: dict,
     feature_config: dict,
-    async_url: str,
 ) -> str:
-    data = aiohttp.FormData()
+    def build_form() -> aiohttp.FormData:
+        data = aiohttp.FormData()
+        data.add_field("file", file_path.read_bytes(), filename=file_path.name)
+        data.add_field("element_formats", json.dumps(element_formats, ensure_ascii=False))
+        data.add_field("feature_config", json.dumps(feature_config, ensure_ascii=False))
 
-    data.add_field("api_key", api_key)
-    data.add_field("file", file_path.read_bytes(), filename=file_path.name)
-    data.add_field("element_formats", json.dumps(element_formats, ensure_ascii=False))
-    data.add_field("feature_config", json.dumps(feature_config, ensure_ascii=False))
+        for output_format in output_formats:
+            data.add_field("output_formats", output_format)
+        return data
 
-    for output_format in output_formats:
-        data.add_field("output_formats", output_format)
-
-    async with session.post(async_url, data=data) as resp:
-        if resp.status != 200:
-            error_text = await resp.text()
-            raise RuntimeError(f"提交任务失败 [{resp.status}]: {error_text}")
-        body = await resp.json()
-
+    body = await somark.post(session, "/parse/async", build_form)
     task_id = (body.get("data") or {}).get("task_id")
     if not task_id:
         raise RuntimeError(f"响应中缺少 task_id: {body}")
@@ -192,20 +187,19 @@ async def submit_task(
 
 async def poll_task(
     session: aiohttp.ClientSession,
+    somark: somark_auth.Connection,
     task_id: str,
-    api_key: str,
-    check_url: str,
     max_retries: int = 300,
     interval: int = 2,
 ) -> dict:
     for _ in range(max_retries):
         await asyncio.sleep(interval)
-        async with session.post(
-            check_url, data={"api_key": api_key, "task_id": task_id}
-        ) as resp:
-            if resp.status != 200:
-                continue
-            body = await resp.json()
+        try:
+            body = await somark.post(
+                session, "/parse/async_check", lambda: aiohttp.FormData({"task_id": task_id})
+            )
+        except somark_auth.TemporaryError:
+            continue
 
         data = body.get("data") or {}
         status = data.get("status")
@@ -220,20 +214,18 @@ async def poll_task(
 
 async def parse_document(
     session: aiohttp.ClientSession,
+    somark: somark_auth.Connection,
     file_path: Path,
-    api_key: str,
     output_formats: list[str],
     element_formats: dict,
     feature_config: dict,
-    async_url: str,
-    check_url: str,
 ) -> dict:
     print(f"  提交解析: {file_path.name}")
     task_id = await submit_task(
-        session, file_path, api_key, output_formats, element_formats, feature_config, async_url
+        session, somark, file_path, output_formats, element_formats, feature_config
     )
     print(f"  等待结果 (task_id={task_id})...")
-    outputs = await poll_task(session, task_id, api_key, check_url)
+    outputs = await poll_task(session, somark, task_id)
     if not isinstance(outputs, dict):
         raise RuntimeError("SoMark 返回结果中的 outputs 不是对象")
     missing = [name for name in output_formats if outputs.get(name) is None]
@@ -305,17 +297,7 @@ def build_diff_report(file1: Path, file2: Path, md1: str, md2: str) -> str:
 
 async def main() -> None:
     args = parse_args()
-    api_key = os.environ.get("SOMARK_API_KEY", "")
-    if not api_key:
-        print("错误：请设置环境变量 SOMARK_API_KEY")
-        raise SystemExit(1)
-
-    base_url = (args.base_url or os.environ.get("SOMARK_BASE_URL", "https://somark.cn/api/v1")).rstrip("/")
-    if not base_url:
-        print("错误：SoMark API base URL 不能为空")
-        raise SystemExit(1)
-    async_url = f"{base_url}/parse/async"
-    check_url = f"{base_url}/parse/async_check"
+    somark = somark_auth.connect_or_exit(args.base_url)
 
     file1 = resolve_file(args.file1)
     file2 = resolve_file(args.file2)
@@ -369,10 +351,10 @@ async def main() -> None:
 
     async with aiohttp.ClientSession() as session:
         outputs1 = await parse_document(
-            session, file1, api_key, output_formats, element_formats, feature_config, async_url, check_url
+            session, somark, file1, output_formats, element_formats, feature_config
         )
         outputs2 = await parse_document(
-            session, file2, api_key, output_formats, element_formats, feature_config, async_url, check_url
+            session, somark, file2, output_formats, element_formats, feature_config
         )
 
     md1 = extract_markdown(outputs1, file1)
@@ -396,7 +378,7 @@ async def main() -> None:
     summary = {
         "file1": str(file1),
         "file2": str(file2),
-        "base_url": base_url,
+        "base_url": somark.base_url,
         "output_dir": str(output_dir),
         "report": str(report_path),
         "file1_markdown": str(output_dir / f"{file1.stem}.md"),
@@ -412,4 +394,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    with somark_auth.exit_on_error():
+        asyncio.run(main())

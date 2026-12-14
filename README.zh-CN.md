@@ -69,33 +69,19 @@ image-parser skill 进一步提供每个文本块在原图上的像素坐标，�
 
 ## 配置
 
-获取 API Key：
-- 中国大陆：[somark.cn](https://somark.cn)
-- 中国大陆以外：[somark.ai](https://somark.ai)
+每台机器登录一次，所有 Skill 共用。首次使用时 Skill 会引导你：在浏览器打开 SoMark 授权页，选择项目并同意即可。
 
-然后根据终端类型设置环境变量：
+也可以自己登录。在任意一个带有 `somark_auth.py` 的已安装 Skill 目录下运行：
 
 ```bash
-# macOS / Linux（Bash、Zsh）
-export SOMARK_API_KEY="sk-your-api-key"
+pip install keyring
+python somark_auth.py login --region cn   # 中国大陆（somark.cn）
+python somark_auth.py login --region ai   # 中国大陆以外（somark.ai）
 ```
 
-```fish
-# Linux（Fish）
-set -x SOMARK_API_KEY "sk-your-api-key"
-```
+`python somark_auth.py usage` 查看剩余页数和各项目用量，`python somark_auth.py status` 查看当前使用的登录，`python somark_auth.py logout` 撤销登录。登录只保存在系统凭据库（Windows 凭据管理器、macOS 钥匙串、Secret Service），不会写入文件。
 
-```powershell
-# Windows PowerShell
-$env:SOMARK_API_KEY = "sk-your-api-key"
-```
-
-```bat
-# Windows 命令提示符（CMD）
-set "SOMARK_API_KEY=sk-your-api-key"
-```
-
-也可以在 Agent 设置中配置。首次使用时，Skill 会引导你完成设置。
+**没有浏览器或系统凭据库的环境**（容器、CI）：在 [somark.cn](https://somark.cn) 或 [somark.ai](https://somark.ai) 创建 API Key，在终端或 Agent 设置中配置环境变量 `SOMARK_API_KEY`。登录和 API Key 同时存在时，使用后配置的那一个。
 
 **免费额度：** SoMark 提供免费解析额度：
 - 中国大陆：前往 [购买页面](https://somark.cn/workbench/purchase)

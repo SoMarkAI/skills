@@ -69,33 +69,19 @@ The image-parser skill goes further: it returns every text block with its exact 
 
 ## Setup
 
-Get an API key:
-- Mainland China (中国大陆): [somark.cn](https://somark.cn)
-- Outside mainland China: [somark.ai](https://somark.ai)
+Log in once per machine. The login covers every skill, and the skill guides you through it on first use: it opens the SoMark page in your browser, you choose a project and approve.
 
-Then set it as an environment variable for your terminal:
+To log in yourself, run this in the directory of any installed skill that has a `somark_auth.py`:
 
 ```bash
-# macOS / Linux (Bash, Zsh)
-export SOMARK_API_KEY="sk-your-api-key"
+pip install keyring
+python somark_auth.py login --region cn   # mainland China (somark.cn)
+python somark_auth.py login --region ai   # outside mainland China (somark.ai)
 ```
 
-```fish
-# Linux (Fish)
-set -x SOMARK_API_KEY "sk-your-api-key"
-```
+`python somark_auth.py usage` shows remaining pages and usage per project, `python somark_auth.py status` shows the login in use, and `python somark_auth.py logout` revokes it. The login is kept in the system credential store (Windows Credential Manager, macOS Keychain, Secret Service), never in a file.
 
-```powershell
-# Windows PowerShell
-$env:SOMARK_API_KEY = "sk-your-api-key"
-```
-
-```bat
-# Windows Command Prompt (CMD)
-set "SOMARK_API_KEY=sk-your-api-key"
-```
-
-Or add it to your agent's settings. The skill will guide you through setup on first use.
+**Without a browser or a credential store**, such as in containers and CI, create an API key at [somark.cn](https://somark.cn) or [somark.ai](https://somark.ai) and set it as the environment variable `SOMARK_API_KEY`, in your terminal or in your agent's settings. When a login and a key are both present, the one configured later is used.
 
 **Free quota:** SoMark offers a free tier:
 - Mainland China (中国大陆): Visit the [purchase page](https://somark.cn/workbench/purchase)

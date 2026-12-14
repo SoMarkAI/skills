@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from somark_client import SoMarkError, parse_document
+from somark_auth import EXIT_LOGIN_REQUIRED
+from somark_client import SoMarkError, SoMarkLoginRequired, parse_document
 
 
 SUPPORTED_DOCUMENT_FORMATS = {
@@ -261,11 +262,16 @@ def main() -> int:
             try:
                 outputs = process_document(path, output_dir, stems[path], args)
                 print_outputs(outputs)
+            except SoMarkLoginRequired:
+                raise
             except Exception as exc:  # Continue other documents in directory mode.
                 failures += 1
                 print(f"failed: {path}: {exc}", file=sys.stderr)
         print(f"Completed {len(paths) - failures}/{len(paths)} documents")
         return 1 if failures else 0
+    except SoMarkLoginRequired as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_LOGIN_REQUIRED
     except (CatalogError, SoMarkError, FileNotFoundError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

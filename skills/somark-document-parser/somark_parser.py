@@ -1,12 +1,13 @@
 import argparse
 import asyncio
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
 
 import aiohttp
+
+import somark_auth
 
 
 SUPPORTED_FORMATS = {
@@ -213,30 +214,25 @@ def normalize_feature_config(feature_config: dict[str, Any]) -> dict[str, bool]:
 
 async def submit_task(
     session: aiohttp.ClientSession,
+    somark: somark_auth.Connection,
     file_path: Path,
-    api_key: str,
     output_formats: list[str],
     element_formats: dict[str, str],
     feature_config: dict[str, bool],
-    async_url: str,
 ) -> str:
-    data = aiohttp.FormData(quote_fields=False)
-    data.add_field("api_key", api_key)
-    filename = file_path.name
-    if "\r" in filename or "\n" in filename:
-        raise ValueError(f"非法文件名（包含换行符）: {filename!r}")
-    data.add_field("file", file_path.read_bytes(), filename=filename)
-    for output_format in output_formats:
-        data.add_field("output_formats", output_format)
-    data.add_field("element_formats", json.dumps(element_formats, ensure_ascii=False))
-    data.add_field("feature_config", json.dumps(feature_config, ensure_ascii=False))
+    def build_form() -> aiohttp.FormData:
+        data = aiohttp.FormData(quote_fields=False)
+        filename = file_path.name
+        if "\r" in filename or "\n" in filename:
+            raise ValueError(f"非法文件名（包含换行符）: {filename!r}")
+        data.add_field("file", file_path.read_bytes(), filename=filename)
+        for output_format in output_formats:
+            data.add_field("output_formats", output_format)
+        data.add_field("element_formats", json.dumps(element_formats, ensure_ascii=False))
+        data.add_field("feature_config", json.dumps(feature_config, ensure_ascii=False))
+        return data
 
-    async with session.post(async_url, data=data) as response:
-        if response.status != 200:
-            error_text = await response.text()
-            raise RuntimeError(f"提交任务失败 [{response.status}]: {error_text}")
-        body = await response.json()
-
+    body = await somark.post(session, "/parse/async", build_form)
     task_id = (body.get("data") or {}).get("task_id")
     if not task_id:
         raise RuntimeError(f"响应中缺少 task_id: {body}")
@@ -245,20 +241,19 @@ async def submit_task(
 
 async def poll_task(
     session: aiohttp.ClientSession,
+    somark: somark_auth.Connection,
     task_id: str,
-    api_key: str,
-    check_url: str,
     max_retries: int = 1000,
     interval: int = 2,
 ) -> dict[str, Any]:
     for _ in range(max_retries):
         await asyncio.sleep(interval)
-        async with session.post(
-            check_url, data={"api_key": api_key, "task_id": task_id}
-        ) as response:
-            if response.status != 200:
-                continue
-            body = await response.json()
+        try:
+            body = await somark.post(
+                session, "/parse/async_check", lambda: aiohttp.FormData({"task_id": task_id})
+            )
+        except somark_auth.TemporaryError:
+            continue
 
         data = body.get("data") or {}
         status = data.get("status")
@@ -344,14 +339,12 @@ def save_outputs(
 
 async def process_file_async(
     session: aiohttp.ClientSession,
+    somark: somark_auth.Connection,
     file_path: Path,
-    api_key: str,
     output_dir: Path,
     output_formats: list[str],
     element_formats: dict[str, str],
     feature_config: dict[str, bool],
-    async_url: str,
-    check_url: str,
 ) -> dict[str, Any]:
     print(f"\n开始解析: {file_path.name}")
     start_time = time.time()
@@ -360,15 +353,14 @@ async def process_file_async(
         print("  提交解析任务...")
         task_id = await submit_task(
             session,
+            somark,
             file_path,
-            api_key,
             output_formats,
             element_formats,
             feature_config,
-            async_url,
         )
         print(f"  等待结果 (task_id={task_id})...")
-        api_response = await poll_task(session, task_id, api_key, check_url)
+        api_response = await poll_task(session, somark, task_id)
         outputs = get_outputs(api_response)
         validate_requested_outputs(outputs, output_formats)
 
@@ -393,21 +385,7 @@ async def process_file_async(
 
 async def main() -> None:
     args = parse_args()
-    api_key = os.environ.get("SOMARK_API_KEY", "")
-    if not api_key:
-        print("错误：请设置环境变量 SOMARK_API_KEY")
-        print('macOS/Linux (Bash/Zsh): export SOMARK_API_KEY="your_key_here"')
-        print('Linux (Fish):           set -x SOMARK_API_KEY "your_key_here"')
-        print('Windows PowerShell:     $env:SOMARK_API_KEY = "your_key_here"')
-        print('Windows CMD:            set "SOMARK_API_KEY=your_key_here"')
-        raise SystemExit(1)
-
-    base_url = (args.base_url or os.environ.get("SOMARK_BASE_URL", "https://somark.cn/api/v1")).rstrip("/")
-    if not base_url:
-        print("错误：SoMark API base URL 不能为空")
-        raise SystemExit(1)
-    async_url = f"{base_url}/parse/async"
-    check_url = f"{base_url}/parse/async_check"
+    somark = somark_auth.connect_or_exit(args.base_url)
 
     try:
         input_path, files_list = resolve_input_paths(args)
@@ -429,14 +407,12 @@ async def main() -> None:
         for file_path in files_list:
             entry = await process_file_async(
                 session,
+                somark,
                 file_path,
-                api_key,
                 output_dir,
                 output_formats,
                 element_formats,
                 feature_config,
-                async_url,
-                check_url,
             )
             results.append(entry)
 
@@ -444,7 +420,7 @@ async def main() -> None:
         "input": str(input_path),
         "output_dir": str(output_dir),
         "request_options": {
-            "base_url": base_url,
+            "base_url": somark.base_url,
             "output_formats": output_formats,
             "element_formats": element_formats,
             "feature_config": feature_config,
@@ -466,4 +442,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    with somark_auth.exit_on_error():
+        asyncio.run(main())
