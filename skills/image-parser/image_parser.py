@@ -270,6 +270,7 @@ def call_somark_sync(
     feature_config: dict[str, bool],
     retries: int = 0,
 ) -> dict[str, Any]:
+    somark.check_upload(file_path)
     # 同一张图片的所有重试共用一个幂等键，重试不会重复建任务。
     idempotency_key = str(uuid.uuid4())
 

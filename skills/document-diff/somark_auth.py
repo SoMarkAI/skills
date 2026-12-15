@@ -4,6 +4,14 @@
     python somark_auth.py status [--output text|json]
     python somark_auth.py logout
     python somark_auth.py usage [--project-id ID] [--start-date D] [--end-date D] [--output text|json]
+    python somark_auth.py use [auto|oxr|private] [--url URL]
+
+Three tiers, like `somark use` in the SoMark CLI. Requests go to one of them:
+- auto (default): the official API, with the login or SOMARK_API_KEY.
+- oxr: the free tier at OXR_BASE_URL. No login and no key; at most 10 MB and 20 pages per file.
+- private: a private deployment at SOMARK_PRIVATE_BASE_URL or the address saved by `use private --url`,
+  with the key in SOMARK_PRIVATE_API_KEY if it needs one. The official key and the login never go there.
+Logging in switches back to auto.
 
 Security rules, the same as in the SoMark CLI:
 - Tokens live only in the system credential store (package `keyring`), never in a file, a log or an
@@ -35,6 +43,7 @@ import urllib.error
 import urllib.request
 import uuid
 import webbrowser
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -57,6 +66,12 @@ REFRESH_MARGIN = 30
 SESSION_LIFETIME = 30 * 24 * 3600
 SUBMIT_PATHS = {"/parse/async", "/parse/sync"}
 
+MODES = ("auto", "oxr", "private")
+OXR_BASE_URL = "https://free-oxr.somark.cn/api/v1"
+OXR_MAX_BYTES = 10 * 1024 * 1024
+OXR_MAX_PAGES = 20
+OXR_SUFFIXES = (".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
+
 # Exit code of a script that needs the user to log in. Not 2: argparse uses that for wrong arguments.
 EXIT_LOGIN_REQUIRED = 3
 
@@ -71,6 +86,10 @@ class LoginRequired(AuthError):
 
 class TemporaryError(RuntimeError):
     """A request failed in a way that may pass: worth trying again."""
+
+
+class UploadRefused(AuthError):
+    """The free tier does not take this file. Nothing was uploaded."""
 
 
 # ---------------------------------------------------------------- language
@@ -373,6 +392,138 @@ def _saved_session() -> dict[str, Any] | None:
     return session if session and session["session_expires_at"] > time.time() else None
 
 
+# ---------------------------------------------------------------- tiers
+
+def _saved_mode() -> str | None:
+    """The tier chosen with `use`. None when it was never chosen."""
+    mode = _read_state().get("mode")
+    return mode if mode in MODES else None
+
+
+def _mode() -> str:
+    return _saved_mode() or "auto"
+
+
+def _is_oxr(url: str) -> bool:
+    return url.strip().rstrip("/") == OXR_BASE_URL
+
+
+def _private_url_problem(url: str) -> str | None:
+    """Why this address cannot be a private deployment. None when it can."""
+    parts = _split(url)
+    if not parts or parts.scheme not in {"http", "https"}:
+        return _tr(
+            f"私有化部署地址必须以 http:// 或 https:// 开头：{url}",
+            f"A private deployment address must start with http:// or https://: {url}",
+        )
+    if parts.hostname in OFFICIAL_HOSTS or _is_oxr(url):
+        return _tr(
+            f"{url} 是 SoMark 官方地址，不是私有化部署。官网请用 auto，免费档请用 oxr",
+            f"{url} is an official SoMark address, not a private deployment. Use auto for the official API, oxr for the free tier.",
+        )
+    return None
+
+
+def _private_base_url() -> str:
+    """SOMARK_PRIVATE_BASE_URL, else the address saved by `use private --url`. Empty when there is neither."""
+    url = os.environ.get("SOMARK_PRIVATE_BASE_URL", "").strip() or _text(_read_state().get("privateBaseUrl")).strip()
+    return url.rstrip("/")
+
+
+def _private_key() -> str | None:
+    """Only from the environment: a key is never written to a file."""
+    return os.environ.get("SOMARK_PRIVATE_API_KEY", "").strip() or None
+
+
+def _auto_target(target: str) -> bool:
+    """An address for the official tier: an official host, or the one the login or SOMARK_AUTH_ORIGIN is for."""
+    if _is_official(target):
+        return True
+    session = _saved_session()
+    if session and _same_origin(target, session["base_url"]):
+        return True
+    override = os.environ.get("SOMARK_AUTH_ORIGIN", "").strip()
+    return bool(override) and _same_origin(target, override)
+
+
+def _pdf_page_count(data: bytes) -> int | None:
+    """Pages of a PDF, read without a PDF library. None when it cannot be told.
+
+    The root of the page tree, an object of /Type /Pages, holds the total in /Count. It is a plain object,
+    or one of the objects compressed into an object stream (/Type /ObjStm).
+    """
+    def counts(chunk: bytes) -> list[int]:
+        if not re.search(rb"/Type\s*/Pages\b", chunk):
+            return []
+        found = re.search(rb"/Count\s+(\d+)", chunk)
+        return [int(found.group(1))] if found else []
+
+    totals: list[int] = []
+    for body in re.findall(rb"\d+\s+\d+\s+obj\b(.*?)\bendobj", data, re.S):
+        head, marker, stream = body.partition(b"stream")
+        if not marker or not re.search(rb"/Type\s*/ObjStm\b", head):
+            totals += counts(body)
+            continue
+        first = re.search(rb"/First\s+(\d+)", head)
+        try:
+            plain = zlib.decompressobj().decompress(stream.lstrip(b"\r\n"))
+        except zlib.error:
+            continue
+        if not first:
+            continue
+        start = int(first.group(1))
+        try:
+            offsets = [int(number) for number in plain[:start].split()[1::2]]
+        except ValueError:
+            continue
+        for index, offset in enumerate(offsets):
+            end = offsets[index + 1] if index + 1 < len(offsets) else len(plain) - start
+            totals += counts(plain[start + offset:start + end])
+    return max(totals) if totals else None
+
+
+def _check_oxr_upload(path: str | Path) -> None:
+    """Refuse a file over the free tier's limits before uploading it. The tier would not parse all of it."""
+    file = Path(path)
+    suffix = file.suffix.lower()
+    other = _tr(
+        f"要解析它，请登录后用官网：{_login_command()}",
+        f"To parse it, log in and use the official API: {_login_command()}",
+    )
+    if suffix not in OXR_SUFFIXES:
+        raise UploadRefused(
+            _tr(
+                f"免费档不支持 {suffix or '没有扩展名的'} 文件，只支持 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP。{other}",
+                f"The free tier does not take {suffix or 'files without an extension'}; only PDF, PNG, JPG, JPEG, BMP, TIF, TIFF and WebP. {other}",
+            )
+        )
+    size = file.stat().st_size
+    if size > OXR_MAX_BYTES:
+        raise UploadRefused(
+            _tr(
+                f"免费档每个文件最大 10 MB，这个文件 {size / 1048576:.2f} MB，没有上传。{other}",
+                f"The free tier takes files up to 10 MB; this one is {size / 1048576:.2f} MB and was not uploaded. {other}",
+            )
+        )
+    if suffix != ".pdf":
+        return
+    pages = _pdf_page_count(file.read_bytes())
+    if pages is None:
+        raise UploadRefused(
+            _tr(
+                f"免费档每个文件最多 20 页，无法确认这个 PDF 的页数，没有上传。{other}",
+                f"The free tier takes up to 20 pages per file, and the page count of this PDF could not be read. It was not uploaded. {other}",
+            )
+        )
+    if pages > OXR_MAX_PAGES:
+        raise UploadRefused(
+            _tr(
+                f"免费档每个文件最多 20 页，这个 PDF 有 {pages} 页，没有上传。{other}",
+                f"The free tier takes up to 20 pages per file; this PDF has {pages}. It was not uploaded. {other}",
+            )
+        )
+
+
 _thread_lock = threading.Lock()
 
 
@@ -535,10 +686,57 @@ def _choose() -> tuple[str, dict[str, Any] | None, str, float]:
 
 
 def connect(base_url: str | None = None, api_key: str | None = None) -> "Connection":
-    """Choose the credential for this run. Notices go to stderr. Raises LoginRequired when there is none."""
-    target = (base_url or os.environ.get("SOMARK_BASE_URL") or "").strip().rstrip("/")
+    """Choose the tier and the credential for this run. Notices go to stderr.
+
+    An address given here decides the tier by itself: the free tier's address is oxr, an official one is auto,
+    any other is a private deployment. Without one, the tier chosen with `use` does. SOMARK_BASE_URL counts
+    like an address given here, but only on the auto tier, as in the SoMark CLI.
+    A private address gets SOMARK_PRIVATE_API_KEY only when it is the private tier's own address.
+    Raises LoginRequired when the official tier has no credential.
+    """
+    environment = os.environ.get("SOMARK_BASE_URL", "").strip()
     if api_key:
-        return Connection(target or DEFAULT_BASE_URL, api_key=api_key)
+        return Connection((base_url or environment or DEFAULT_BASE_URL).strip().rstrip("/"), api_key=api_key)
+    given = (base_url or "").strip().rstrip("/")
+    target = given or (environment.rstrip("/") if _mode() == "auto" else "")
+    if target:
+        if _is_oxr(target):
+            return Connection(OXR_BASE_URL, tier="oxr")
+        if not _auto_target(target):
+            own = _private_base_url()
+            key = _private_key() if own and _same_origin(own, target) else None
+            if given or key:
+                # Before tiers, such an address went with SOMARK_API_KEY. That still holds until a tier is chosen.
+                legacy = os.environ.get("SOMARK_API_KEY", "").strip() if _saved_mode() is None else ""
+                return Connection(target, api_key=key or legacy or None, tier="private")
+            # Until a tier is chosen, SOMARK_BASE_URL works as before tiers: SOMARK_API_KEY goes there below, the login does not.
+            if _saved_mode() is not None:
+                raise AuthError(
+                    _tr(
+                        f"SOMARK_BASE_URL（{target}）不是 SoMark 官方地址，应用授权和 SOMARK_API_KEY 都不会发往那里。"
+                        "私有化部署请运行 use private --url 该地址，需要 Key 时设置 SOMARK_PRIVATE_API_KEY",
+                        f"SOMARK_BASE_URL ({target}) is not an official SoMark address, so neither the login nor "
+                        "SOMARK_API_KEY is sent there. For a private deployment run use private --url with that address, "
+                        "and set SOMARK_PRIVATE_API_KEY if it needs a key.",
+                    )
+                )
+    elif _mode() == "oxr":
+        return Connection(OXR_BASE_URL, tier="oxr")
+    elif _mode() == "private":
+        url = _private_base_url()
+        if not url:
+            raise AuthError(
+                _tr(
+                    "当前是私有化部署档，但没有地址。请运行 use private --url https://你的地址/api/v1，"
+                    "或设置环境变量 SOMARK_PRIVATE_BASE_URL",
+                    "The private tier is chosen, but it has no address. Run use private --url https://your-host/api/v1, "
+                    "or set SOMARK_PRIVATE_BASE_URL.",
+                )
+            )
+        problem = _private_url_problem(url)
+        if problem:
+            raise AuthError(problem)
+        return Connection(url, api_key=_private_key(), tier="private")
 
     use, session, key, _ = _choose()
     notice = ""
@@ -606,12 +804,29 @@ def _print_error(text: str) -> None:
 
 
 class Connection:
-    """One credential, and the API address it is for."""
+    """One credential, or none on the free tier, and the API address it is for."""
 
-    def __init__(self, base_url: str, *, api_key: str | None = None, session: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        session: dict[str, Any] | None = None,
+        tier: str = "auto",
+    ):
         self.base_url = base_url
+        self.tier = tier
         self._api_key = api_key
         self._session = session
+
+    def check_upload(self, path: str | Path) -> None:
+        """Call before uploading a file. Raises UploadRefused when the free tier does not take it."""
+        if self.tier == "oxr":
+            _check_oxr_upload(path)
+
+    def _credential(self, token: str | None) -> dict[str, str]:
+        """Form fields of the credential: none with a token, and none without a key."""
+        return {} if token or not self._api_key else {"api_key": self._api_key}
 
     async def post(self, http: Any, path: str, build_form: Callable[[], Any]) -> dict[str, Any]:
         """POST with an aiohttp session. `build_form` returns a new aiohttp.FormData each time it is called.
@@ -623,8 +838,8 @@ class Connection:
         while True:
             token = self.token()
             form = build_form()
-            if token is None:
-                form.add_field("api_key", self._api_key)
+            for name, value in self._credential(token).items():
+                form.add_field(name, value)
             async with http.post(
                 self.base_url + path,
                 data=form,
@@ -658,7 +873,7 @@ class Connection:
         renewed = False
         while True:
             token = self.token()
-            body, content_type = build_body({} if token else {"api_key": self._api_key or ""})
+            body, content_type = build_body(self._credential(token))
             request = urllib.request.Request(
                 self.base_url + path,
                 data=body,
@@ -947,8 +1162,14 @@ def login(region: str | None = None, open_browser: bool = True, device_label: st
         _key_configured_at(key)
     session = _session_from(origin, site, data)
     replaced = _keep(session)
+    # Like somark login: a login chooses the official API, which also ends the setup from before the tiers.
+    left = _saved_mode()
+    with contextlib.suppress(OSError):
+        _write_state(mode="auto")
 
     print(_tr("已登录", "Logged in"))
+    if left not in (None, "auto"):
+        print(_tr(f"已从 {left} 切回官网（auto）", f"Switched from {left} back to the official API (auto)"))
     print(_tr(f"站点：{site}", f"Site: {site}"))
     print(_tr(f"账号：{session['account_label']}", f"Account: {session['account_label']}"))
     print(
@@ -1026,7 +1247,9 @@ def logout() -> None:
             )
         _set_saved_site(None)
     print(_tr("已退出登录", "Logged out"))
-    if os.environ.get("SOMARK_API_KEY", "").strip():
+    if _mode() != "auto":
+        print(_tr(f"当前档位仍是 {_mode()}，之后的请求照常发往它", f"The tier is still {_mode()}; later requests go there as before."))
+    elif os.environ.get("SOMARK_API_KEY", "").strip():
         print(
             _tr(
                 "环境变量 SOMARK_API_KEY 仍然生效，之后的请求会使用它",
@@ -1035,14 +1258,69 @@ def logout() -> None:
         )
 
 
+def _tier_status(mode: str) -> tuple[bool, str, list[str]]:
+    """Whether the free or the private tier can take requests, its address, and lines describing it."""
+    if mode == "oxr":
+        return True, OXR_BASE_URL, [
+            _tr("档位：oxr（免费档，无需登录）", "Tier: oxr (free tier, no login)"),
+            _tr(f"地址：{OXR_BASE_URL}", f"Address: {OXR_BASE_URL}"),
+            _tr(
+                "限制：每个文件最大 10 MB、最多 20 页；只支持 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP",
+                "Limits: up to 10 MB and 20 pages per file; PDF, PNG, JPG, JPEG, BMP, TIF, TIFF and WebP only",
+            ),
+        ]
+    url = _private_base_url()
+    problem = _private_url_problem(url) if url else None
+    lines = [_tr("档位：private（私有化部署）", "Tier: private (private deployment)")]
+    if not url:
+        lines.append(
+            _tr(
+                "地址：未设置。请运行 use private --url https://你的地址/api/v1，或设置 SOMARK_PRIVATE_BASE_URL",
+                "Address: not set. Run use private --url https://your-host/api/v1, or set SOMARK_PRIVATE_BASE_URL",
+            )
+        )
+    else:
+        lines.append(problem or _tr(f"地址：{url}", f"Address: {url}"))
+        key = _private_key()
+        lines.append(
+            _tr(f"API Key：{_mask(key)}，来自环境变量 SOMARK_PRIVATE_API_KEY", f"API key: {_mask(key)}, from SOMARK_PRIVATE_API_KEY")
+            if key
+            else _tr("API Key：未设置（不带 Key 请求）", "API key: none (requests carry no key)")
+        )
+    return bool(url) and problem is None, url, lines
+
+
 def status(output: str = "text") -> bool:
-    """Print which credential requests use. Returns whether there is one."""
+    """Print which tier and credential requests use. Returns whether they can be sent."""
+    mode = _mode()
+    if mode != "auto":
+        ready, url, lines = _tier_status(mode)
+        if output == "json":
+            print(
+                json.dumps(
+                    {
+                        "logged_in": ready,
+                        "active_mode": mode,
+                        "credential": mode,
+                        "base_url": url or None,
+                        "api_key_masked": _mask(_private_key() or "") if mode == "private" and _private_key() else None,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return ready
+        print("Ready" if ready else "Not ready")
+        for line in lines:
+            print(line)
+        return ready
+
     use, session, key, key_at = _choose()
     if output == "json":
         print(
             json.dumps(
                 {
                     "logged_in": use != "none",
+                    "active_mode": "auto",
                     "credential": use,
                     "base_url": session["base_url"] if use == "session" and session else None,
                     "project_id": session["project_id"] if session else None,
@@ -1111,8 +1389,11 @@ def usage(
     def build_body(credential: dict[str, str]) -> tuple[bytes, str]:
         return urlencode({**credential, **filters}).encode("utf-8"), "application/x-www-form-urlencoded"
 
+    connection = connect(base_url)
+    if connection.tier == "oxr":
+        raise AuthError(_tr("免费档（oxr）没有用量查询", "The free tier (oxr) has no usage query."))
     try:
-        payload = _json(connect(base_url).request("/usage", build_body, AUTH_TIMEOUT))
+        payload = _json(connection.request("/usage", build_body, AUTH_TIMEOUT))
     except urllib.error.HTTPError as exc:
         raise _failure(exc.code, exc.read().decode("utf-8", "replace")) from None
     except urllib.error.URLError as exc:
@@ -1155,6 +1436,49 @@ def usage(
         print(f"{'-' if number is None else number}  {label}  {pages(item.get('total_pages'))}")
 
 
+def use(mode: str | None = None, url: str | None = None) -> None:
+    """Choose the tier, like `somark use`. Without a tier, show which ones are ready."""
+    if mode is None:
+        auto_ready = _choose()[0] != "none"
+        private = _private_base_url()
+        print(f"active_mode={_mode()}")
+        print(f"auto     ready={auto_ready}")
+        print(f"oxr      ready=True  base_url={OXR_BASE_URL}")
+        print(f"private  ready={_tier_status('private')[0]}  base_url={private or '(not set)'}")
+        return
+    mode = "auto" if mode == "api" else mode
+    if url is not None and mode != "private":
+        raise AuthError(_tr("--url 只用于 private", "--url is only for private"))
+    if mode == "auto" and _choose()[0] == "none":
+        raise LoginRequired(
+            _tr(
+                f"官网需要登录。请运行下面的命令，登录后会自动切回 auto：\n  {_login_command()}\n或{_API_KEY_ZH}",
+                f"The official API needs a login. Run this command; logging in switches back to auto:\n  {_login_command()}\n{_API_KEY_EN}",
+            )
+        )
+    if mode == "private":
+        if url is not None:
+            problem = _private_url_problem(url.strip())
+            if problem:
+                raise AuthError(problem)
+            _write_state(privateBaseUrl=url.strip().rstrip("/"))
+        ready, _, _ = _tier_status("private")
+        if not ready:
+            target = _private_base_url()
+            raise AuthError(
+                (_private_url_problem(target) if target else None)
+                or _tr(
+                    "请提供私有化部署地址：use private --url https://你的地址/api/v1，或设置 SOMARK_PRIVATE_BASE_URL",
+                    "Give the private deployment address: use private --url https://your-host/api/v1, or set SOMARK_PRIVATE_BASE_URL.",
+                )
+            )
+    _write_state(mode=mode)
+    print(_tr(f"已切换到 {mode}", f"Switched to {mode}"))
+    if mode != "auto":
+        for line in _tier_status(mode)[2]:
+            print(line)
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(AttributeError):
@@ -1175,11 +1499,18 @@ def main(argv: list[str] | None = None) -> int:
     usage_parser.add_argument("--end-date", help="YYYY-MM-DD; default: today")
     usage_parser.add_argument("--output", choices=["text", "json"], default="text")
     usage_parser.add_argument("--base-url", help="API address, when an API key belongs to another region")
+    use_parser = commands.add_parser(
+        "use", help="choose the API: auto (official, default), oxr (free tier, no login) or private; show them without one"
+    )
+    use_parser.add_argument("mode", nargs="?", choices=["auto", "api", "oxr", "private"])
+    use_parser.add_argument("--url", help="private deployment address, such as https://your-host/api/v1")
     args = parser.parse_args(argv)
 
     try:
         if args.command == "login":
             login(args.region, not args.no_open, args.device_label)
+        elif args.command == "use":
+            use(args.mode, args.url)
         elif args.command == "usage":
             usage(args.project_id, args.start_date, args.end_date, args.output, args.base_url)
         elif args.command == "logout":

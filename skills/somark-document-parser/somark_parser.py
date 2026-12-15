@@ -220,6 +220,8 @@ async def submit_task(
     element_formats: dict[str, str],
     feature_config: dict[str, bool],
 ) -> str:
+    somark.check_upload(file_path)
+
     def build_form() -> aiohttp.FormData:
         data = aiohttp.FormData(quote_fields=False)
         filename = file_path.name

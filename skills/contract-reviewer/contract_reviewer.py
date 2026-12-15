@@ -145,6 +145,8 @@ async def submit_task(
     element_formats: dict[str, str],
     feature_config: dict[str, bool],
 ) -> str:
+    somark.check_upload(file_path)
+
     def build_form() -> aiohttp.FormData:
         data = aiohttp.FormData()
         data.add_field("file", file_path.read_bytes(), filename=file_path.name)

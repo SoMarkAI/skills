@@ -139,6 +139,10 @@ def submit_parse(
         raise FileNotFoundError(f"file not found: {file_path}")
     if file_path.stat().st_size > MAX_FILE_BYTES:
         raise ValueError("file exceeds SoMark's 200 MB limit")
+    try:
+        somark.check_upload(file_path)
+    except somark_auth.UploadRefused as exc:
+        raise SoMarkError(str(exc)) from exc
 
     fields = [
         ("output_formats", "json"),

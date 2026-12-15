@@ -76,6 +76,8 @@ The scripts need a SoMark login (`python skills/somark-document-parser/somark_au
 - Tokens live only in the system credential store. Never write one to a file, a log, an environment variable or an argument, and never add a plaintext fallback.
 - A request carries one credential: a Bearer token or the `api_key` form field. Send requests through `Connection.post` (aiohttp) or `Connection.request` (urllib) instead of calling the API directly.
 - The token goes only to the API address that the login returned, and redirects are not followed.
+- Requests go to one of three tiers, chosen with `somark_auth.py use auto|oxr|private` like `somark use` in the CLI: the official API, the free tier (no credential), or a private deployment (`SOMARK_PRIVATE_BASE_URL` or `use private --url`, key only in `SOMARK_PRIVATE_API_KEY`). The login never goes to either, and the official key does not either. `SOMARK_PRIVATE_API_KEY` goes only to the private tier's own address. The one exception keeps old setups working: a private address in `--base-url` or `SOMARK_BASE_URL` still gets `SOMARK_API_KEY` until a tier is chosen.
+- Call `connection.check_upload(file_path)` before uploading a file. It refuses files over the free tier's limits (10 MB, 20 pages, 8 formats) and does nothing on the other tiers.
 
 Tests: `python -m unittest discover tests` (needs `aiohttp` and the dependencies of somark-pdf-text-layer).
 
