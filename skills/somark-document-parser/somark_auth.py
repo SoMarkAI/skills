@@ -1419,6 +1419,8 @@ def usage(
     ):
         if data.get(name) is not None:
             print(f"{label}: {pages(data[name])}")
+    if data.get("dashboard_url"):
+        print(f"Dashboard: {data['dashboard_url']}")
     print(_tr("以上是整个账户的余额，不区分项目", "These balances cover the whole account, not a single project."))
     block = data.get("usage")
     if not isinstance(block, dict):

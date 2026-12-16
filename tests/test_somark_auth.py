@@ -450,7 +450,7 @@ class RequestTest(AuthTest):
 class UsageTest(AuthTest):
     def test_sends_the_filters_with_one_credential(self):
         self.login()
-        self.server.on(f"{API}/usage", (200, {"remaining_paid_pages": 5, "usage": {
+        self.server.on(f"{API}/usage", (200, {"remaining_paid_pages": 5, "dashboard_url": "https://somark.cn/workbench", "usage": {
             "range": {}, "total_pages": 3,
             "projects": [{"project_id": None, "project_name": None, "total_pages": 3}],
         }}))
@@ -460,6 +460,7 @@ class UsageTest(AuthTest):
         self.assertEqual(sent["headers"]["Authorization"], "Bearer access-1")
         self.assertEqual(sent["body"], b"project_id=prj_1")
         self.assertIn("已删除或未归属", output.getvalue())
+        self.assertIn("Dashboard: https://somark.cn/workbench\n", output.getvalue())
 
     def test_refuses_bad_dates_before_sending(self):
         for arguments in (["--start-date", "2026-02-30"], ["--start-date", "2026-12-10", "--end-date", "2026-11-11"]):
