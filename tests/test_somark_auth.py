@@ -451,8 +451,8 @@ class UsageTest(AuthTest):
     def test_sends_the_filters_with_one_credential(self):
         self.login()
         self.server.on(f"{API}/usage", (200, {"remaining_paid_pages": 5, "dashboard_url": "https://somark.cn/workbench", "usage": {
-            "range": {}, "total_pages": 3,
-            "projects": [{"project_id": None, "project_name": None, "total_pages": 3}],
+            "range": {}, "consumed_total_pages": 3,
+            "projects": [{"project_id": None, "project_name": None, "consumed_pages": 3}],
         }}))
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(somark_auth.main(["usage", "--project-id", "prj_1"]), 0)
@@ -460,6 +460,7 @@ class UsageTest(AuthTest):
         self.assertEqual(sent["headers"]["Authorization"], "Bearer access-1")
         self.assertEqual(sent["body"], b"project_id=prj_1")
         self.assertIn("已删除或未归属", output.getvalue())
+        self.assertIn("Used Pages: 3\n", output.getvalue())
         self.assertIn("Dashboard: https://somark.cn/workbench\n", output.getvalue())
 
     def test_refuses_bad_dates_before_sending(self):
@@ -556,11 +557,17 @@ class TierTest(AuthTest):
         connection.request("/parse/async_check", self.body, 5)
         return self.server.sent(f"{API}/parse/async_check")[-1]
 
+    def other_server(self):
+        """A private deployment: another host than the login's."""
+        server = Server()
+        self.addCleanup(server.close)
+        return server
+
     def test_oxr_sends_no_credential_even_with_a_login_and_a_key(self):
         os.environ["SOMARK_API_KEY"] = KEY
         self.login()
-        self.assertEqual(self.use("oxr")[0], 0)
         with patch.object(somark_auth, "OXR_BASE_URL", f"{self.server.url}{API}"):
+            self.assertEqual(self.use("oxr")[0], 0)
             connection = self.connect()
             sent = self.check_sent(connection)
         self.assertEqual(connection.tier, "oxr")
@@ -608,93 +615,149 @@ class TierTest(AuthTest):
             self.assertEqual(somark_auth._pdf_page_count(compressed_pdf(pages)), pages)
         self.assertIsNone(somark_auth._pdf_page_count(b"%PDF-1.7\n"))
 
-    def test_private_sends_only_the_private_key(self):
-        os.environ.update(SOMARK_API_KEY=KEY, SOMARK_PRIVATE_API_KEY=self.PRIVATE_KEY)
+    def test_both_free_tier_sites_are_the_free_tier(self):
+        os.environ["SOMARK_API_KEY"] = KEY
+        for address in somark_auth.OXR_BASE_URLS.values():
+            with self.subTest(address):
+                connection = self.connect(address + "/")
+                self.assertEqual((connection.tier, connection.base_url, connection._api_key), ("oxr", address, None))
+                self.assertIsNotNone(somark_auth._private_url_problem(address))
+
+    def test_the_free_tier_follows_the_language_without_a_login(self):
+        self.use("oxr")
+        self.assertEqual(self.connect().base_url, somark_auth.OXR_BASE_URLS["cn"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            somark_auth.logout()
+        os.environ["SOMARK_LANG"] = "en"
+        self.use("oxr")
+        self.assertEqual(self.connect().base_url, somark_auth.OXR_BASE_URLS["ai"])
+
+    def test_a_switch_to_private_drops_the_login_and_the_key_set_before(self):
+        os.environ["SOMARK_API_KEY"] = KEY
         self.login()
-        self.assertEqual(self.use("private", "--url", f"{self.server.url}{API}/")[0], 0)
+        private = self.other_server()
+        code, output = self.use("private", "--url", f"{private.url}{API}/")
+        self.assertEqual(code, 0)
+        self.assertIn("SOMARK_API_KEY", output)
         connection = self.connect()
-        sent = self.check_sent(connection)
-        self.assertEqual((connection.tier, connection.base_url), ("private", f"{self.server.url}{API}"))
+        self.assertEqual((connection.tier, connection.base_url, connection._api_key), ("private", f"{private.url}{API}", None))
+        self.assertIsNone(self.session())
+        self.assertEqual(len(self.server.sent(f"{AUTH}revoke")), 1)
+        # A key set after the switch goes there, in the form only, and is not written to a file.
+        os.environ["SOMARK_API_KEY"] = self.PRIVATE_KEY
+        private.on(f"{API}/parse/async_check", (200, {}))
+        self.connect().request("/parse/async_check", self.body, 5)
+        sent = private.sent(f"{API}/parse/async_check")[-1]
         self.assertNotIn("Authorization", sent["headers"])
         self.assertIn(self.PRIVATE_KEY.encode(), sent["body"])
-        self.assertNotIn(KEY.encode(), sent["body"])
         self.assertNotIn(self.PRIVATE_KEY, (self.home / "somark-skills.json").read_text(encoding="utf-8"))
 
     def test_private_without_a_key_sends_none(self):
-        os.environ.update(SOMARK_API_KEY=KEY, SOMARK_PRIVATE_BASE_URL=f"{self.server.url}{API}")
-        self.use("private")
-        self.assertEqual(self.check_sent(self.connect())["body"], b"task_id=t1")
-
-    def test_private_needs_a_private_address(self):
         code, output = self.use("private")
         self.assertEqual(code, 1)
-        self.assertIn("SOMARK_PRIVATE_BASE_URL", output)
-        for official in ("https://somark.cn/api/v1", somark_auth.OXR_BASE_URL):
-            with self.subTest(official):
-                self.assertEqual(self.use("private", "--url", official)[0], 1)
-        self.assertIsNone(somark_auth._saved_mode())
+        self.assertIn("--url", output)
+        private = self.other_server()
+        self.assertEqual(self.use("private", "--url", f"{private.url}{API}")[0], 0)
+        private.on(f"{API}/parse/async_check", (200, {}))
+        self.connect().request("/parse/async_check", self.body, 5)
+        self.assertEqual(private.sent(f"{API}/parse/async_check")[-1]["body"], b"task_id=t1")
 
-    def test_auto_needs_a_login_or_a_key(self):
+    def test_a_refused_private_address_drops_nothing(self):
+        self.login()
+        refused = (
+            "https://somark.cn/api/v1",
+            "http://somark.cn/api/v1",
+            somark_auth.OXR_BASE_URLS["ai"],
+            f"{self.server.url}{API}",
+            "ftp://private.example",
+        )
+        for address in refused:
+            with self.subTest(address):
+                self.assertEqual(self.use("private", "--url", address)[0], 1)
+        self.assertIsNotNone(self.session())
+        self.assertEqual(somark_auth._mode(), "api")
+
+    def test_api_needs_a_login_or_a_key(self):
         self.use("oxr")
-        code, output = self.use("auto")
-        self.assertEqual((code, somark_auth._mode()), (1, "oxr"))
+        code, output = self.use("api")
+        self.assertEqual((code, somark_auth._mode()), (1, "api"))
         self.assertIn("login", output)
+        self.assertEqual(self.use("api")[0], 1)
         os.environ["SOMARK_API_KEY"] = KEY
-        self.assertEqual(self.use("api")[0], 0)
-        self.assertEqual(somark_auth._mode(), "auto")
+        code, output = self.use("api")
+        self.assertEqual(code, 0)
+        self.assertIn("已经在用 api", output)
 
-    def test_logging_in_switches_back_to_auto(self):
+    def test_logging_in_switches_back_to_api(self):
         self.use("oxr")
         self.assertIn("切回官网", self.login())
+        self.assertEqual(somark_auth._mode(), "api")
         self.assertEqual(self.connect().token(), "access-1")
 
-    def test_an_address_decides_the_tier_by_itself(self):
+    def test_a_key_without_an_address_follows_the_address_given(self):
         os.environ["SOMARK_API_KEY"] = KEY
-        self.assertEqual(self.connect(somark_auth.OXR_BASE_URL).tier, "oxr")
-        legacy = self.connect("https://private.example/api/v1")
-        self.assertEqual((legacy.tier, legacy._api_key), ("private", KEY))
-        # Once a tier is chosen, the official key no longer goes to other hosts.
-        self.use("oxr")
-        self.assertIsNone(self.connect("https://private.example/api/v1")._api_key)
-        # The private key goes only to the private tier's own address.
-        os.environ["SOMARK_PRIVATE_API_KEY"] = self.PRIVATE_KEY
-        self.assertIsNone(self.connect("https://private.example/api/v1")._api_key)
-        os.environ["SOMARK_PRIVATE_BASE_URL"] = "https://private.example/api/v1"
-        self.assertEqual(self.connect("https://private.example/api/v1")._api_key, self.PRIVATE_KEY)
-        self.assertEqual(self.connect("https://somark.cn/api/v1").tier, "auto")
+        private = self.connect("https://private.example/api/v1")
+        self.assertEqual((private.tier, private._api_key), ("private", KEY))
+        official = self.connect("https://somark.ai/api/v1")
+        self.assertEqual((official.tier, official.base_url, official._api_key), ("api", "https://somark.ai/api/v1", KEY))
+        with self.assertRaises(somark_auth.AuthError):
+            self.connect("http://somark.cn/api/v1")
 
-    def test_an_environment_address_outside_somark_gets_only_the_old_key(self):
-        os.environ["SOMARK_BASE_URL"] = "https://private.example/api/v1"
+    def test_a_key_set_up_with_a_private_address_stays_there(self):
+        os.environ.update(SOMARK_API_KEY=KEY, SOMARK_BASE_URL="https://private.example/api/v1")
+        here = self.connect()
+        self.assertEqual((here.tier, here.base_url, here._api_key, here.token()), ("private", "https://private.example/api/v1", KEY, None))
+        self.assertEqual(self.connect("https://private.example/api/v1/")._api_key, KEY)
+        self.assertIsNone(self.connect("https://other.example/api/v1")._api_key)
         with self.assertRaises(somark_auth.LoginRequired):
-            self.connect()
-        os.environ["SOMARK_API_KEY"] = KEY
-        legacy = self.connect()
-        self.assertEqual((legacy.base_url, legacy._api_key, legacy.token()), ("https://private.example/api/v1", KEY, None))
-        # A login chooses the auto tier. From then on neither the login nor the official key goes there.
+            self.connect("https://somark.cn/api/v1")
+        # The login never goes there either.
         self.login()
-        self.assertEqual(somark_auth._saved_mode(), "auto")
-        with self.assertRaises(somark_auth.AuthError) as refused:
-            self.connect()
-        self.assertIn("use private --url", str(refused.exception))
-        os.environ.update(SOMARK_PRIVATE_API_KEY=self.PRIVATE_KEY, SOMARK_PRIVATE_BASE_URL="https://private.example/api/v1")
-        self.assertEqual(self.connect()._api_key, self.PRIVATE_KEY)
+        os.environ.update(SOMARK_API_KEY=KEY, SOMARK_BASE_URL="https://private2.example/api/v1")
+        self.assertIsNone(self.connect().token())
 
-    def test_the_environment_address_does_not_override_a_chosen_tier(self):
+    def test_an_official_environment_address_shares_the_key_with_other_official_ones(self):
         os.environ.update(SOMARK_API_KEY=KEY, SOMARK_BASE_URL="https://somark.ai/api/v1")
         self.assertEqual(self.connect().base_url, "https://somark.ai/api/v1")
-        self.use("oxr")
-        self.assertEqual(self.connect().tier, "oxr")
-        self.assertEqual(self.connect("https://somark.ai/api/v1").tier, "auto")
+        self.assertEqual(self.connect("https://somark.cn/api/v1")._api_key, KEY)
 
-    def test_status_and_use_show_the_tiers(self):
+    def test_a_switch_freezes_the_environment_until_it_changes(self):
+        os.environ.update(SOMARK_API_KEY=KEY, SOMARK_BASE_URL="https://private.example/api/v1")
+        self.assertEqual(somark_auth._mode(), "private")
+        code, output = self.use("oxr")
+        self.assertEqual(code, 0)
+        self.assertIn("SOMARK_API_KEY", output)
+        self.assertIn("SOMARK_BASE_URL", output)
+        self.assertEqual(self.connect().tier, "oxr")
+        os.environ["SOMARK_BASE_URL"] = "https://private2.example/api/v1"
+        changed = self.connect()
+        self.assertEqual((changed.base_url, changed._api_key), ("https://private2.example/api/v1", None))
+        os.environ["SOMARK_API_KEY"] = self.PRIVATE_KEY
+        self.assertEqual(self.connect()._api_key, self.PRIVATE_KEY)
+
+    def test_fields_from_before_the_single_address_are_ignored_and_removed(self):
+        somark_auth._write_state(mode="private", privateBaseUrl="https://private.example/api/v1")
+        self.assertEqual(somark_auth._mode(), "api")
+        self.use("oxr")
+        state = json.loads((self.home / "somark-skills.json").read_text(encoding="utf-8"))
+        self.assertNotIn("mode", state)
+        self.assertNotIn("privateBaseUrl", state)
+
+    def test_status_and_use_show_the_tier(self):
         self.use("oxr")
         shown = self.status()
         self.assertTrue(shown.startswith("Ready\n"))
         self.assertIn("档位：oxr", shown)
         listed = self.use()[1]
         self.assertIn("active_mode=oxr", listed)
-        self.assertIn("auto     ready=False", listed)
-        self.assertIn("private  ready=False  base_url=(not set)", listed)
+        self.assertIn(f"base_url={somark_auth.OXR_BASE_URLS['cn']}", listed)
+
+    def test_logout_clears_the_address(self):
+        self.use("oxr")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            somark_auth.logout()
+        self.assertIn("已清除", output.getvalue())
+        self.assertEqual(somark_auth._mode(), "api")
 
     def test_the_free_tier_has_no_usage(self):
         self.use("oxr")

@@ -4,14 +4,19 @@
     python somark_auth.py status [--output text|json]
     python somark_auth.py logout
     python somark_auth.py usage [--project-id ID] [--start-date D] [--end-date D] [--output text|json]
-    python somark_auth.py use [auto|oxr|private] [--url URL]
+    python somark_auth.py use [api|oxr|private] [--url URL]
 
-Three tiers, like `somark use` in the SoMark CLI. Requests go to one of them:
-- auto (default): the official API, with the login or SOMARK_API_KEY.
-- oxr: the free tier at OXR_BASE_URL. No login and no key; at most 10 MB and 20 pages per file.
-- private: a private deployment at SOMARK_PRIVATE_BASE_URL or the address saved by `use private --url`,
-  with the key in SOMARK_PRIVATE_API_KEY if it needs one. The official key and the login never go there.
-Logging in switches back to auto.
+One address and one key, like the SoMark CLI's base_url and api_key:
+- The address is SOMARK_BASE_URL, else the one chosen with `use`, else the official API. `use` keeps only
+  one: choosing another replaces it, and `use api`, logging in and logging out remove it.
+- The key is SOMARK_API_KEY. It is never written to a file.
+The address decides the tier, like `somark use` in the SoMark CLI:
+- api (default): the official API, with the login or SOMARK_API_KEY.
+- oxr: the free tier at free-oxr.somark.cn or free-oxr.somark.ai. No login and no key; at most 10 MB and 20
+  pages per file.
+- private: any other address, a private deployment. SOMARK_API_KEY goes there when it is set; the login never does.
+Switching tiers, or logging in to the other site, ends the login, and the values then in SOMARK_API_KEY and
+SOMARK_BASE_URL stop counting until they are changed: nothing set up for one tier is carried to another.
 
 Security rules, the same as in the SoMark CLI:
 - Tokens live only in the system credential store (package `keyring`), never in a file, a log or an
@@ -66,8 +71,12 @@ REFRESH_MARGIN = 30
 SESSION_LIFETIME = 30 * 24 * 3600
 SUBMIT_PATHS = {"/parse/async", "/parse/sync"}
 
-MODES = ("auto", "oxr", "private")
-OXR_BASE_URL = "https://free-oxr.somark.cn/api/v1"
+OXR_BASE_URLS = {"cn": "https://free-oxr.somark.cn/api/v1", "ai": "https://free-oxr.somark.ai/api/v1"}
+# Tests replace this with a local server. While it is one of the two real addresses, the site picks which.
+OXR_BASE_URL = OXR_BASE_URLS["cn"]
+_ENV_HOLD_NAMES = ("SOMARK_API_KEY", "SOMARK_BASE_URL", "SOMARK_API_BASE_URL")
+# Fields of the state file from before the single address. They are ignored, and removed by the next switch.
+_LEGACY_STATE_KEYS = ("mode", "privateBaseUrl")
 OXR_MAX_BYTES = 10 * 1024 * 1024
 OXR_MAX_PAGES = 20
 OXR_SUFFIXES = (".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
@@ -270,12 +279,42 @@ def _read_state() -> dict[str, Any]:
 
 
 def _write_state(**changes: Any) -> None:
-    state = {**_read_state(), **changes}
+    """Merge the changes into the state file. A change to None removes the field."""
+    state = {name: value for name, value in {**_read_state(), **changes}.items() if value is not None}
     target = _home() / f"{SERVICE}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
     temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, target)
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _hold_env() -> None:
+    """Freeze the current credential environment values. A tier or site switch calls this."""
+    held = {}
+    for name in _ENV_HOLD_NAMES:
+        raw = os.environ.get(name, "")
+        if raw.strip():
+            held[name] = _digest(raw)
+    _write_state(envHold=held or None)
+
+
+def _env(name: str) -> str:
+    """The variable's value, or empty when a switch froze this exact value. Unsetting it lifts the freeze."""
+    raw = os.environ.get(name, "")
+    text = raw.strip()
+    held = _read_state().get("envHold")
+    if not isinstance(held, dict) or name not in held:
+        return text
+    if text and held.get(name) == _digest(raw):
+        return ""
+    held = {key: value for key, value in held.items() if key != name}
+    with contextlib.suppress(OSError):
+        _write_state(envHold=held or None)
+    return text
 
 
 def _key_configured_at(key: str) -> float:
@@ -394,18 +433,73 @@ def _saved_session() -> dict[str, Any] | None:
 
 # ---------------------------------------------------------------- tiers
 
-def _saved_mode() -> str | None:
-    """The tier chosen with `use`. None when it was never chosen."""
-    mode = _read_state().get("mode")
-    return mode if mode in MODES else None
+def _configured_base_url() -> tuple[str, str]:
+    """The address requests go to, and where it is set: SOMARK_BASE_URL (or SOMARK_API_BASE_URL), else the
+    one `use` saved. ("", "") when there is neither: the official API."""
+    for name in ("SOMARK_BASE_URL", "SOMARK_API_BASE_URL"):
+        value = _env(name).rstrip("/")
+        if value:
+            return value, name
+    saved = _text(_read_state().get("baseUrl")).strip().rstrip("/")
+    return (saved, "use") if saved else ("", "")
+
+
+def _set_base_url(url: str | None) -> None:
+    """`use` keeps one address: writing one removes the old one, and the fields from before the single address."""
+    _write_state(baseUrl=url or None, **{name: None for name in _LEGACY_STATE_KEYS})
+
+
+def _tier_of(url: str) -> str:
+    """api, oxr or private: the address decides. No address is the official API."""
+    if not url:
+        return "api"
+    if _is_oxr(url):
+        return "oxr"
+    return "api" if _auto_target(url) else "private"
 
 
 def _mode() -> str:
-    return _saved_mode() or "auto"
+    return _tier_of(_configured_base_url()[0])
+
+
+def _key_follows(configured: str, given: str) -> bool:
+    """Whether SOMARK_API_KEY goes to an address given to connect(), as in the SoMark CLI: it does, unless it was
+    set up with an address somewhere else."""
+    if not configured:
+        return True
+    if _tier_of(configured) == "api" and _tier_of(given) == "api":
+        return True
+    return _same_origin(configured, given)
+
+
+def _held_env_names() -> list[str]:
+    return [name for name in _ENV_HOLD_NAMES if os.environ.get(name, "").strip() and not _env(name)]
+
+
+def _warn_held_env() -> None:
+    names = ", ".join(_held_env_names())
+    if names:
+        print(
+            _tr(
+                f"这些环境变量里原来的值已停用，修改或删除后才会重新生效：{names}",
+                f"The previous values of these environment variables are now ignored. Change or unset them to use them again: {names}",
+            )
+        )
+
+
+def _active_oxr_url() -> str:
+    """The free-tier address. A test may point OXR_BASE_URL at a local server."""
+    if OXR_BASE_URL not in OXR_BASE_URLS.values():
+        return OXR_BASE_URL
+    site = _saved_site()
+    if site not in OXR_BASE_URLS:
+        site = "ai" if _language() == "en" else "cn"
+    return OXR_BASE_URLS[site]
 
 
 def _is_oxr(url: str) -> bool:
-    return url.strip().rstrip("/") == OXR_BASE_URL
+    normalized = url.strip().rstrip("/")
+    return normalized == OXR_BASE_URL.rstrip("/") or normalized in OXR_BASE_URLS.values()
 
 
 def _private_url_problem(url: str) -> str | None:
@@ -418,21 +512,10 @@ def _private_url_problem(url: str) -> str | None:
         )
     if parts.hostname in OFFICIAL_HOSTS or _is_oxr(url):
         return _tr(
-            f"{url} 是 SoMark 官方地址，不是私有化部署。官网请用 auto，免费档请用 oxr",
-            f"{url} is an official SoMark address, not a private deployment. Use auto for the official API, oxr for the free tier.",
+            f"{url} 是 SoMark 官方地址，不是私有化部署。官网请用 api，免费档请用 oxr",
+            f"{url} is an official SoMark address, not a private deployment. Use api for the official API, oxr for the free tier.",
         )
     return None
-
-
-def _private_base_url() -> str:
-    """SOMARK_PRIVATE_BASE_URL, else the address saved by `use private --url`. Empty when there is neither."""
-    url = os.environ.get("SOMARK_PRIVATE_BASE_URL", "").strip() or _text(_read_state().get("privateBaseUrl")).strip()
-    return url.rstrip("/")
-
-
-def _private_key() -> str | None:
-    """Only from the environment: a key is never written to a file."""
-    return os.environ.get("SOMARK_PRIVATE_API_KEY", "").strip() or None
 
 
 def _auto_target(target: str) -> bool:
@@ -675,10 +758,13 @@ def _mask(key: str) -> str:
     return f"{key[:4]}...{key[-4:]}" if len(key) > 8 else "***"
 
 
-def _choose() -> tuple[str, dict[str, Any] | None, str, float]:
-    """("session" | "api_key" | "none", session, key, key_at): the one configured later is used."""
+def _choose(key: str | None = None) -> tuple[str, dict[str, Any] | None, str, float]:
+    """("session" | "api_key" | "none", session, key, key_at): the one configured later is used.
+
+    The key is SOMARK_API_KEY unless one is given; "" means none.
+    """
     session = _saved_session()
-    key = os.environ.get("SOMARK_API_KEY", "").strip()
+    key = _env("SOMARK_API_KEY") if key is None else key
     key_at = _key_configured_at(key) if key else 0.0
     if session and (not key or session["configured_at"] >= key_at):
         return "session", session, key, key_at
@@ -686,59 +772,41 @@ def _choose() -> tuple[str, dict[str, Any] | None, str, float]:
 
 
 def connect(base_url: str | None = None, api_key: str | None = None) -> "Connection":
-    """Choose the tier and the credential for this run. Notices go to stderr.
+    """Choose the address and the credential for this run. Notices go to stderr.
 
-    An address given here decides the tier by itself: the free tier's address is oxr, an official one is auto,
-    any other is a private deployment. Without one, the tier chosen with `use` does. SOMARK_BASE_URL counts
-    like an address given here, but only on the auto tier, as in the SoMark CLI.
-    A private address gets SOMARK_PRIVATE_API_KEY only when it is the private tier's own address.
-    Raises LoginRequired when the official tier has no credential.
+    The address is the one given here, else SOMARK_BASE_URL, else the one chosen with `use`, else the official
+    API. It decides the tier: a free-tier address is oxr, an official one (or the login's) is api, any other is a
+    private deployment. The key is the one given here, else SOMARK_API_KEY; the free tier gets none. An address
+    given here gets SOMARK_API_KEY unless the key is set up with an address somewhere else, as in the SoMark CLI.
+    The login goes only to its own address.
+    Raises LoginRequired when the official API has no credential.
     """
-    environment = os.environ.get("SOMARK_BASE_URL", "").strip()
-    if api_key:
-        return Connection((base_url or environment or DEFAULT_BASE_URL).strip().rstrip("/"), api_key=api_key)
+    configured, _ = _configured_base_url()
     given = (base_url or "").strip().rstrip("/")
-    target = given or (environment.rstrip("/") if _mode() == "auto" else "")
-    if target:
-        if _is_oxr(target):
-            return Connection(OXR_BASE_URL, tier="oxr")
-        if not _auto_target(target):
-            own = _private_base_url()
-            key = _private_key() if own and _same_origin(own, target) else None
-            if given or key:
-                # Before tiers, such an address went with SOMARK_API_KEY. That still holds until a tier is chosen.
-                legacy = os.environ.get("SOMARK_API_KEY", "").strip() if _saved_mode() is None else ""
-                return Connection(target, api_key=key or legacy or None, tier="private")
-            # Until a tier is chosen, SOMARK_BASE_URL works as before tiers: SOMARK_API_KEY goes there below, the login does not.
-            if _saved_mode() is not None:
-                raise AuthError(
-                    _tr(
-                        f"SOMARK_BASE_URL（{target}）不是 SoMark 官方地址，应用授权和 SOMARK_API_KEY 都不会发往那里。"
-                        "私有化部署请运行 use private --url 该地址，需要 Key 时设置 SOMARK_PRIVATE_API_KEY",
-                        f"SOMARK_BASE_URL ({target}) is not an official SoMark address, so neither the login nor "
-                        "SOMARK_API_KEY is sent there. For a private deployment run use private --url with that address, "
-                        "and set SOMARK_PRIVATE_API_KEY if it needs a key.",
-                    )
-                )
-    elif _mode() == "oxr":
-        return Connection(OXR_BASE_URL, tier="oxr")
-    elif _mode() == "private":
-        url = _private_base_url()
-        if not url:
-            raise AuthError(
-                _tr(
-                    "当前是私有化部署档，但没有地址。请运行 use private --url https://你的地址/api/v1，"
-                    "或设置环境变量 SOMARK_PRIVATE_BASE_URL",
-                    "The private tier is chosen, but it has no address. Run use private --url https://your-host/api/v1, "
-                    "or set SOMARK_PRIVATE_BASE_URL.",
-                )
+    target = given or configured
+    explicit_key = (api_key or "").strip()
+    environment_key = _env("SOMARK_API_KEY")
+    follows = not given or _key_follows(configured, given)
+    key = explicit_key or (environment_key if follows else "")
+    if environment_key and not explicit_key and not follows:
+        _print_error(
+            _tr(
+                f"SOMARK_API_KEY 是和地址 {configured} 一起配置的，这次请求（{given}）不会带上它",
+                f"SOMARK_API_KEY is set up with {configured}; this request ({given}) will not carry it.",
             )
-        problem = _private_url_problem(url)
+        )
+    tier = _tier_of(target)
+    if tier == "oxr":
+        return Connection(target, tier="oxr")
+    if tier == "private":
+        problem = _private_url_problem(target)
         if problem:
             raise AuthError(problem)
-        return Connection(url, api_key=_private_key(), tier="private")
+        return Connection(target, api_key=key or None, tier="private")
+    if explicit_key:
+        return Connection(target or DEFAULT_BASE_URL, api_key=explicit_key)
 
-    use, session, key, _ = _choose()
+    use, session, key, _ = _choose(key)
     notice = ""
     if use == "session" and session and target and not _same_origin(target, session["base_url"]):
         use = "api_key" if key else "none"
@@ -812,7 +880,7 @@ class Connection:
         *,
         api_key: str | None = None,
         session: dict[str, Any] | None = None,
-        tier: str = "auto",
+        tier: str = "api",
     ):
         self.base_url = base_url
         self.tier = tier
@@ -1128,6 +1196,22 @@ def _session_expiry(value: str, now: float) -> float:
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
 
 
+def _drop_login() -> None:
+    """Revoke and delete the saved login without changing the tier."""
+    site = _saved_site()
+    if not site:
+        return
+    try:
+        with _locked(site):
+            session = _load(site)
+            if session:
+                _revoke(session)
+            _delete(site)
+    except (AuthError, TemporaryError, OSError):
+        return
+    _set_saved_site(None)
+
+
 def login(region: str | None = None, open_browser: bool = True, device_label: str | None = None) -> None:
     if region is None:
         region = "ai" if _language() == "en" else "cn"
@@ -1143,6 +1227,13 @@ def login(region: str | None = None, open_browser: bool = True, device_label: st
     origin = _auth_origin(region)
     site = _site_of(origin)
     _load(site)  # Fails here, before the browser, when there is no credential store.
+    # Like somark login: another tier or another site drops the login, and the environment's values stop counting.
+    left = _mode()
+    previous = _saved_site()
+    if left != "api" or (previous and previous != site):
+        _hold_env()
+        _drop_login()
+        _warn_held_env()
 
     label = _device_label(device_label)
     if device_label and label:
@@ -1157,19 +1248,18 @@ def login(region: str | None = None, open_browser: bool = True, device_label: st
     data = _wait_for_approval(origin, created)
 
     # Dates an API key already here to before this login, so that the login counts as the newer configuration.
-    key = os.environ.get("SOMARK_API_KEY", "").strip()
+    key = _env("SOMARK_API_KEY")
     if key:
         _key_configured_at(key)
     session = _session_from(origin, site, data)
     replaced = _keep(session)
-    # Like somark login: a login chooses the official API, which also ends the setup from before the tiers.
-    left = _saved_mode()
+    # A login chooses the official API: the address chosen with `use` goes.
     with contextlib.suppress(OSError):
-        _write_state(mode="auto")
+        _set_base_url(None)
 
     print(_tr("已登录", "Logged in"))
-    if left not in (None, "auto"):
-        print(_tr(f"已从 {left} 切回官网（auto）", f"Switched from {left} back to the official API (auto)"))
+    if left != "api":
+        print(_tr(f"已从 {left} 切回官网（api）", f"Switched from {left} back to the official API (api)"))
     print(_tr(f"站点：{site}", f"Site: {site}"))
     print(_tr(f"账号：{session['account_label']}", f"Account: {session['account_label']}"))
     print(
@@ -1246,10 +1336,21 @@ def logout() -> None:
                 )
             )
         _set_saved_site(None)
+    saved = _text(_read_state().get("baseUrl")).strip()
+    with contextlib.suppress(OSError):
+        _set_base_url(None)
     print(_tr("已退出登录", "Logged out"))
-    if _mode() != "auto":
-        print(_tr(f"当前档位仍是 {_mode()}，之后的请求照常发往它", f"The tier is still {_mode()}; later requests go there as before."))
-    elif os.environ.get("SOMARK_API_KEY", "").strip():
+    if saved:
+        print(_tr(f"use 选择的地址（{saved}）已清除", f"The address chosen with use ({saved}) was cleared."))
+    configured, source = _configured_base_url()
+    if configured:
+        print(
+            _tr(
+                f"环境变量 {source}（{configured}）仍然生效，之后的请求发往那里",
+                f"The {source} environment variable ({configured}) is still set; later requests go there.",
+            )
+        )
+    if _env("SOMARK_API_KEY"):
         print(
             _tr(
                 "环境变量 SOMARK_API_KEY 仍然生效，之后的请求会使用它",
@@ -1258,43 +1359,37 @@ def logout() -> None:
         )
 
 
-def _tier_status(mode: str) -> tuple[bool, str, list[str]]:
-    """Whether the free or the private tier can take requests, its address, and lines describing it."""
-    if mode == "oxr":
-        return True, OXR_BASE_URL, [
+def _tier_lines(tier: str, url: str, source: str) -> tuple[bool, list[str]]:
+    """Whether the free or the private tier at this address can take requests, and lines describing it."""
+    where = _tr(f"（来自环境变量 {source}）", f" (from {source})") if source.startswith("SOMARK_") else ""
+    if tier == "oxr":
+        return True, [
             _tr("档位：oxr（免费档，无需登录）", "Tier: oxr (free tier, no login)"),
-            _tr(f"地址：{OXR_BASE_URL}", f"Address: {OXR_BASE_URL}"),
+            _tr(f"地址：{url}{where}", f"Address: {url}{where}"),
             _tr(
                 "限制：每个文件最大 10 MB、最多 20 页；只支持 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP",
                 "Limits: up to 10 MB and 20 pages per file; PDF, PNG, JPG, JPEG, BMP, TIF, TIFF and WebP only",
             ),
         ]
-    url = _private_base_url()
-    problem = _private_url_problem(url) if url else None
-    lines = [_tr("档位：private（私有化部署）", "Tier: private (private deployment)")]
-    if not url:
-        lines.append(
-            _tr(
-                "地址：未设置。请运行 use private --url https://你的地址/api/v1，或设置 SOMARK_PRIVATE_BASE_URL",
-                "Address: not set. Run use private --url https://your-host/api/v1, or set SOMARK_PRIVATE_BASE_URL",
-            )
-        )
-    else:
-        lines.append(problem or _tr(f"地址：{url}", f"Address: {url}"))
-        key = _private_key()
-        lines.append(
-            _tr(f"API Key：{_mask(key)}，来自环境变量 SOMARK_PRIVATE_API_KEY", f"API key: {_mask(key)}, from SOMARK_PRIVATE_API_KEY")
-            if key
-            else _tr("API Key：未设置（不带 Key 请求）", "API key: none (requests carry no key)")
-        )
-    return bool(url) and problem is None, url, lines
+    problem = _private_url_problem(url)
+    key = _env("SOMARK_API_KEY")
+    lines = [
+        _tr("档位：private（私有化部署）", "Tier: private (private deployment)"),
+        problem or _tr(f"地址：{url}{where}", f"Address: {url}{where}"),
+        _tr(f"API Key：{_mask(key)}，来自环境变量 SOMARK_API_KEY", f"API key: {_mask(key)}, from SOMARK_API_KEY")
+        if key
+        else _tr("API Key：未设置（不带 Key 请求）", "API key: none (requests carry no key)"),
+    ]
+    return problem is None, lines
 
 
 def status(output: str = "text") -> bool:
     """Print which tier and credential requests use. Returns whether they can be sent."""
-    mode = _mode()
-    if mode != "auto":
-        ready, url, lines = _tier_status(mode)
+    url, source = _configured_base_url()
+    mode = _tier_of(url)
+    if mode != "api":
+        ready, lines = _tier_lines(mode, url, source)
+        key = _env("SOMARK_API_KEY") if mode == "private" else ""
         if output == "json":
             print(
                 json.dumps(
@@ -1302,8 +1397,8 @@ def status(output: str = "text") -> bool:
                         "logged_in": ready,
                         "active_mode": mode,
                         "credential": mode,
-                        "base_url": url or None,
-                        "api_key_masked": _mask(_private_key() or "") if mode == "private" and _private_key() else None,
+                        "base_url": url,
+                        "api_key_masked": _mask(key) if key else None,
                     },
                     ensure_ascii=False,
                 )
@@ -1320,7 +1415,7 @@ def status(output: str = "text") -> bool:
             json.dumps(
                 {
                     "logged_in": use != "none",
-                    "active_mode": "auto",
+                    "active_mode": "api",
                     "credential": use,
                     "base_url": session["base_url"] if use == "session" and session else None,
                     "project_id": session["project_id"] if session else None,
@@ -1429,56 +1524,78 @@ def usage(
     start = window.get("start_date") or _tr("全部历史", "all history")
     end = window.get("end_date") or _tr("今天", "today")
     print(f"Usage: {start} .. {end}")
-    print(f"Used Pages: {pages(block.get('total_pages'))}")
+    print(f"Used Pages: {pages(block.get('consumed_total_pages', block.get('total_pages')))}")
     for item in block.get("projects") or []:
         if not isinstance(item, dict):
             continue
         number = item.get("project_id")
         label = item.get("project_name") or (_tr("已删除或未归属", "Deleted or unassigned") if number is None else "")
-        print(f"{'-' if number is None else number}  {label}  {pages(item.get('total_pages'))}")
+        print(f"{'-' if number is None else number}  {label}  {pages(item.get('consumed_pages', item.get('total_pages')))}")
 
 
 def use(mode: str | None = None, url: str | None = None) -> None:
-    """Choose the tier, like `somark use`. Without a tier, show which ones are ready."""
+    """Choose the tier, like `somark use`. Without a tier, show the current one.
+
+    Switching keeps one address: the old address and the login are dropped, and the values in SOMARK_API_KEY and
+    SOMARK_BASE_URL stop counting until they are changed. Nothing is dropped when the new address is refused.
+    """
+    configured, _ = _configured_base_url()
+    current = _tier_of(configured)
     if mode is None:
-        auto_ready = _choose()[0] != "none"
-        private = _private_base_url()
-        print(f"active_mode={_mode()}")
-        print(f"auto     ready={auto_ready}")
-        print(f"oxr      ready=True  base_url={OXR_BASE_URL}")
-        print(f"private  ready={_tier_status('private')[0]}  base_url={private or '(not set)'}")
+        print(f"active_mode={current}")
+        print(f"base_url={configured or '(not set)'}")
         return
-    mode = "auto" if mode == "api" else mode
     if url is not None and mode != "private":
         raise AuthError(_tr("--url 只用于 private", "--url is only for private"))
-    if mode == "auto" and _choose()[0] == "none":
-        raise LoginRequired(
-            _tr(
-                f"官网需要登录。请运行下面的命令，登录后会自动切回 auto：\n  {_login_command()}\n或{_API_KEY_ZH}",
-                f"The official API needs a login. Run this command; logging in switches back to auto:\n  {_login_command()}\n{_API_KEY_EN}",
-            )
-        )
+    target = ""
     if mode == "private":
-        if url is not None:
-            problem = _private_url_problem(url.strip())
-            if problem:
-                raise AuthError(problem)
-            _write_state(privateBaseUrl=url.strip().rstrip("/"))
-        ready, _, _ = _tier_status("private")
-        if not ready:
-            target = _private_base_url()
+        target = (url or "").strip().rstrip("/") or (configured if current == "private" else "")
+        if not target:
             raise AuthError(
-                (_private_url_problem(target) if target else None)
-                or _tr(
-                    "请提供私有化部署地址：use private --url https://你的地址/api/v1，或设置 SOMARK_PRIVATE_BASE_URL",
-                    "Give the private deployment address: use private --url https://your-host/api/v1, or set SOMARK_PRIVATE_BASE_URL.",
+                _tr(
+                    "请提供私有化部署地址：use private --url https://你的地址/api/v1",
+                    "Give the private deployment address: use private --url https://your-host/api/v1.",
                 )
             )
-    _write_state(mode=mode)
+        problem = _private_url_problem(target)
+        if problem:
+            raise AuthError(problem)
+        if _tier_of(target) != "private":
+            raise AuthError(
+                _tr(
+                    f"{target} 是官网或登录用的地址，不是私有化部署。官网请用 api",
+                    f"{target} is the address of the official API or of the login, not a private deployment. Use api.",
+                )
+            )
+    if mode == current and (mode != "private" or target == configured):
+        if mode == "api" and _choose()[0] == "none":
+            raise LoginRequired(
+                _tr(
+                    f"官网需要登录。请运行下面的命令：\n  {_login_command()}\n或{_API_KEY_ZH}",
+                    f"The official API needs a login. Run this command:\n  {_login_command()}\n{_API_KEY_EN}",
+                )
+            )
+        print(_tr(f"已经在用 {mode}", f"Already using {mode}"))
+        print(f"active_mode={mode}")
+        return
+
+    oxr = _active_oxr_url()  # The login's site picks the free tier's site: read it before the login goes.
+    _hold_env()
+    _drop_login()
+    _set_base_url(oxr if mode == "oxr" else target or None)
+    if mode == "api":
+        _warn_held_env()
+        raise LoginRequired(
+            _tr(
+                f"已切换到官网，之前的登录已清除。请重新登录：\n  {_login_command()}",
+                f"Switched to the official API and cleared the previous login. Log in again:\n  {_login_command()}",
+            )
+        )
     print(_tr(f"已切换到 {mode}", f"Switched to {mode}"))
-    if mode != "auto":
-        for line in _tier_status(mode)[2]:
-            print(line)
+    print(f"active_mode={mode}")
+    for line in _tier_lines(mode, *_configured_base_url())[1]:
+        print(line)
+    _warn_held_env()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1502,9 +1619,9 @@ def main(argv: list[str] | None = None) -> int:
     usage_parser.add_argument("--output", choices=["text", "json"], default="text")
     usage_parser.add_argument("--base-url", help="API address, when an API key belongs to another region")
     use_parser = commands.add_parser(
-        "use", help="choose the API: auto (official, default), oxr (free tier, no login) or private; show them without one"
+        "use", help="choose the API: api (official, default), oxr (free tier, no login) or private; show them without one"
     )
-    use_parser.add_argument("mode", nargs="?", choices=["auto", "api", "oxr", "private"])
+    use_parser.add_argument("mode", nargs="?", choices=["api", "oxr", "private"])
     use_parser.add_argument("--url", help="private deployment address, such as https://your-host/api/v1")
     args = parser.parse_args(argv)
 

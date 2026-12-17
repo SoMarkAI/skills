@@ -275,15 +275,15 @@ Never ask for an API key or a token in chat, and never print one. To revoke the 
 
 **Balance and usage:** only when the user asks, run `python somark_auth.py usage` (optional `--project-id`, `--start-date`, `--end-date`). The output names every project of the account.
 
-**Free tier and private deployments:** requests go to one of three tiers, the same as `somark use` in the SoMark CLI. The default is `auto`, the official API with the login above. Switch only when the user asks for it, because the tier decides where their files are uploaded.
+**Free tier and private deployments:** requests go to one of three tiers, the same as `somark use` in the SoMark CLI. The default is `api`, the official API with the login above. Switch only when the user asks for it, because the tier decides where their files are uploaded. Switching ends the login, and the values already in `SOMARK_API_KEY` and `SOMARK_BASE_URL` stop counting until the user changes them.
 
 | Command | Tier |
 | --- | --- |
-| `python somark_auth.py use oxr` | The free tier. No login and no key. Up to 10 MB and 20 pages per file; PDF, PNG, JPG, JPEG, BMP, TIF, TIFF and WebP only. Larger files are refused before upload. |
-| `python somark_auth.py use private --url https://their-host/api/v1` | The user's private deployment. If it needs a key, the user sets `SOMARK_PRIVATE_API_KEY` themselves. The official key and the login are never sent there. |
-| `python somark_auth.py use auto` | Back to the official API. Logging in also switches back. |
+| `python somark_auth.py use oxr` | The free tier (free-oxr.somark.cn, or free-oxr.somark.ai outside mainland China). No login and no key. Up to 10 MB and 20 pages per file; PDF, PNG, JPG, JPEG, BMP, TIF, TIFF and WebP only. Larger files are refused before upload. |
+| `python somark_auth.py use private --url https://their-host/api/v1` | The user's private deployment. If it needs a key, the user sets `SOMARK_API_KEY` to that deployment's key themselves after switching. The login is never sent there. |
+| `python somark_auth.py use api` | Back to the official API. Logging in also switches back. |
 
-`python somark_auth.py use` lists the tiers and which ones are ready. `status` shows the current tier.
+`python somark_auth.py use` shows the current tier and address. `status` shows whether requests can be sent. `logout` also clears the address chosen with `use`.
 
 Free quota is available:
 - Mainland China (中国大陆): https://somark.cn/workbench/purchase
