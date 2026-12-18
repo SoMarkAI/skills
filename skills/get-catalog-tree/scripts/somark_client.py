@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import json
 import mimetypes
-import os
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+import somark_auth
 
 
-DEFAULT_BASE_URL = "https://somark.cn/api/v1"
 MAX_FILE_BYTES = 200 * 1024 * 1024
 
 DEFAULT_ELEMENT_FORMATS = {
@@ -41,6 +40,10 @@ class SoMarkError(RuntimeError):
 
 class SoMarkTransientError(SoMarkError):
     """Raised for a temporary network or server error that polling may retry."""
+
+
+class SoMarkLoginRequired(SoMarkError):
+    """Raised when the user has to log in to SoMark first."""
 
 
 def _escape_disposition(value: str) -> str:
@@ -96,16 +99,27 @@ def _decode_json(raw: bytes, context: str) -> dict[str, Any]:
     return payload
 
 
-def _request_json(request: urllib.request.Request, timeout: float) -> dict[str, Any]:
+def _request_json(
+    somark: somark_auth.Connection,
+    path: str,
+    build_body: Callable[[dict[str, str]], tuple[bytes, str]],
+    timeout: float,
+) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
+        raw = somark.request(path, build_body, timeout)
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
-        error_type = SoMarkTransientError if exc.code >= 500 else SoMarkError
+        transient = exc.code == 429 or exc.code >= 500
+        error_type = SoMarkTransientError if transient else SoMarkError
         raise error_type(f"HTTP {exc.code}: {body}") from exc
     except urllib.error.URLError as exc:
         raise SoMarkTransientError(f"network request failed: {exc.reason}") from exc
+    except somark_auth.TemporaryError as exc:
+        raise SoMarkTransientError(str(exc)) from exc
+    except somark_auth.LoginRequired as exc:
+        raise SoMarkLoginRequired(str(exc)) from exc
+    except somark_auth.AuthError as exc:
+        raise SoMarkError(str(exc)) from exc
     return _decode_json(raw, "SoMark")
 
 
@@ -118,29 +132,28 @@ def _check_api_error(payload: dict[str, Any], context: str) -> None:
 
 def submit_parse(
     file_path: Path,
-    api_key: str,
-    base_url: str,
+    somark: somark_auth.Connection,
     request_timeout: float = 120.0,
 ) -> str:
     if not file_path.is_file():
         raise FileNotFoundError(f"file not found: {file_path}")
     if file_path.stat().st_size > MAX_FILE_BYTES:
         raise ValueError("file exceeds SoMark's 200 MB limit")
+    try:
+        somark.check_upload(file_path)
+    except somark_auth.UploadRefused as exc:
+        raise SoMarkError(str(exc)) from exc
 
     fields = [
-        ("api_key", api_key),
         ("output_formats", "json"),
         ("element_formats", json.dumps(DEFAULT_ELEMENT_FORMATS, ensure_ascii=False)),
         ("feature_config", json.dumps(DEFAULT_FEATURE_CONFIG, ensure_ascii=False)),
     ]
-    body, content_type = _encode_multipart(fields, "file", file_path)
-    request = urllib.request.Request(
-        f"{base_url.rstrip('/')}/parse/async",
-        data=body,
-        headers={"Content-Type": content_type, "Accept": "application/json"},
-        method="POST",
-    )
-    payload = _request_json(request, request_timeout)
+
+    def build_body(credential: dict[str, str]) -> tuple[bytes, str]:
+        return _encode_multipart([*credential.items(), *fields], "file", file_path)
+
+    payload = _request_json(somark, "/parse/async", build_body, request_timeout)
     _check_api_error(payload, "parse submission")
     data = payload.get("data")
     task_id = data.get("task_id") if isinstance(data, dict) else None
@@ -151,8 +164,7 @@ def submit_parse(
 
 def poll_parse(
     task_id: str,
-    api_key: str,
-    base_url: str,
+    somark: somark_auth.Connection,
     poll_interval: float = 2.0,
     overall_timeout: float = 1800.0,
     request_timeout: float = 120.0,
@@ -160,22 +172,14 @@ def poll_parse(
     deadline = time.monotonic() + overall_timeout
     last_error: str | None = None
 
+    def build_body(credential: dict[str, str]) -> tuple[bytes, str]:
+        form = urllib.parse.urlencode({**credential, "task_id": task_id})
+        return form.encode("utf-8"), "application/x-www-form-urlencoded"
+
     while time.monotonic() < deadline:
         time.sleep(max(0.1, poll_interval))
-        form = urllib.parse.urlencode(
-            {"api_key": api_key, "task_id": task_id}
-        ).encode("utf-8")
-        request = urllib.request.Request(
-            f"{base_url.rstrip('/')}/parse/async_check",
-            data=form,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "application/json",
-            },
-            method="POST",
-        )
         try:
-            payload = _request_json(request, request_timeout)
+            payload = _request_json(somark, "/parse/async_check", build_body, request_timeout)
         except SoMarkTransientError as exc:
             last_error = str(exc)
             continue
@@ -200,18 +204,15 @@ def parse_document(
     poll_interval: float = 2.0,
     overall_timeout: float = 1800.0,
 ) -> dict[str, Any]:
-    resolved_key = api_key or os.environ.get("SOMARK_API_KEY", "")
-    if not resolved_key:
-        raise SoMarkError("SOMARK_API_KEY is not configured")
-    resolved_url = (base_url or os.environ.get("SOMARK_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
-    if not resolved_url:
-        raise SoMarkError("SoMark base URL is empty")
+    try:
+        somark = somark_auth.connect(base_url, api_key)
+    except somark_auth.LoginRequired as exc:
+        raise SoMarkLoginRequired(str(exc)) from exc
 
-    task_id = submit_parse(file_path, resolved_key, resolved_url)
+    task_id = submit_parse(file_path, somark)
     return poll_parse(
         task_id,
-        resolved_key,
-        resolved_url,
+        somark,
         poll_interval=poll_interval,
         overall_timeout=overall_timeout,
     )

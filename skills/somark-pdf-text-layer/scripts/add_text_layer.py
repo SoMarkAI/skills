@@ -8,6 +8,7 @@
 #   "fonttools>=4.60,<5",
 #   "pylatexenc==2.10",
 #   "aiohttp>=3.9,<4",
+#   "keyring>=25",
 # ]
 # ///
 """Add a searchable Unicode text layer to a PDF using public SoMark data."""
@@ -38,10 +39,11 @@ from pdf_overlay import coordinate_size, from_page, image_for, write_overlay
 from somark_content import FIGURE_TYPES, FORMULA_TYPES, TEXT_TYPES, clean, content_regions, read_pages, sha256, table_layout
 from text_preflight import covers_block, inspect_page, read_text_layer, region_word_matches
 
+# The parser's exit code when there is no SoMark login (EXIT_LOGIN_REQUIRED in its somark_auth.py).
+EXIT_LOGIN_REQUIRED = 3
+
 
 def parse_source(source, parser_script):
-    if not os.environ.get("SOMARK_API_KEY"):
-        raise ValueError("Set SOMARK_API_KEY locally, or provide a matching SoMark JSON file")
     if parser_script is None:
         skills_dir = Path(__file__).resolve().parents[2]
         parser_script = skills_dir / "somark-document-parser" / "somark_parser.py"
@@ -76,8 +78,14 @@ def parse_source(source, parser_script):
                                     timeout=2100, check=False)
         except subprocess.TimeoutExpired as exc:
             raise ValueError("The SoMark parser timed out while processing this PDF") from exc
+        if result.returncode == EXIT_LOGIN_REQUIRED:
+            login_script = parser_script.resolve().with_name("somark_auth.py")
+            raise ValueError(
+                f'Log in to SoMark first: "{sys.executable}" "{login_script}" login\n'
+                "Or provide a matching SoMark JSON file"
+            )
         if result.returncode:
-            raise ValueError("SoMark parsing failed. Check the API key, regional API address, and input PDF")
+            raise ValueError("SoMark parsing failed. Check the SoMark login, regional API address, and input PDF")
         parsed = output / f"{parser_input.stem}.json"
         if not parsed.is_file():
             raise ValueError("The SoMark parser completed without JSON output")
