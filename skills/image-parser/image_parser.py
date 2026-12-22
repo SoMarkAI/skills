@@ -56,17 +56,17 @@ def parse_json_list(value: str) -> list[str]:
         parsed = json.loads(value)
 
     except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(f"数组参数必须是合法 JSON: {exc}") from exc
+        raise argparse.ArgumentTypeError(f"JSON 数组格式有误，请检查第 {exc.lineno} 行第 {exc.colno} 列附近的内容。") from exc
 
     if not isinstance(parsed, list) or not parsed:
         raise argparse.ArgumentTypeError(
-            '数组参数必须是 JSON 数组，例如 \'["markdown", "json"]\''
+            '请使用 JSON 数组指定输出格式，例如 \'["markdown", "json"]\''
         )
 
     normalized: list[str] = []
     for item in parsed:
         if not isinstance(item, str) or not item.strip():
-            raise argparse.ArgumentTypeError("数组参数中的每一项都必须是非空字符串")
+            raise argparse.ArgumentTypeError("请为每个输出格式提供非空字符串，例如 \"markdown\" 或 \"json\"。")
 
         normalized.append(item.strip())
 
@@ -77,16 +77,16 @@ def parse_json_dict(value: str) -> dict[str, Any]:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(f"字典参数必须是合法 JSON: {exc}") from exc
+        raise argparse.ArgumentTypeError(f"JSON 对象格式有误，请检查第 {exc.lineno} 行第 {exc.colno} 列附近的内容。") from exc
 
     if not isinstance(parsed, dict):
         raise argparse.ArgumentTypeError(
-            '字典参数必须是 JSON 对象，例如 \'{"image": "url"}\''
+            "请使用 JSON 对象，并用双引号括起字段名。"
         )
 
     for key, item in parsed.items():
         if isinstance(item, str) and not item.strip():
-            raise argparse.ArgumentTypeError(f"字典参数中的字段 '{key}' 不能为空字符串")
+            raise argparse.ArgumentTypeError(f"字段 {key} 的值不能为空。请提供有效值或移除该字段。")
         if isinstance(item, str):
             parsed[key] = item.strip()
 
@@ -95,39 +95,39 @@ def parse_json_dict(value: str) -> dict[str, Any]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Image Parser: use SoMark sync API to parse image text and normalize to text+bbox schema"
+        description="使用 SoMark 识别图片中的文字，并提取文字边界框坐标。"
     )
-    parser.add_argument("-f", "--file", type=str, help="single image file path")
-    parser.add_argument("-d", "--dir", type=str, help="image directory path")
+    parser.add_argument("-f", "--file", type=str, help="单张图片的文件路径")
+    parser.add_argument("-d", "--dir", type=str, help="批量解析的图片目录")
     parser.add_argument(
         "-o",
         "--output",
         type=str,
         default="./image_parser_output",
-        help="output directory",
+        help="输出目录（默认为 ./image_parser_output）",
     )
     parser.add_argument(
         "--api-key",
         type=str,
         default="",
-        help="SoMark API key [NOT RECOMMENDED: exposes key in process list and shell history; prefer somark_auth.py login]",
+        help="通过命令行传入 API Key 可能导致密钥出现在进程列表和命令历史中，建议使用 python somark_auth.py login 登录。",
     )
     parser.add_argument(
         "--retries",
         type=int,
         default=2,
-        help="number of retries on network error (default: 2)",
+        help="网络请求失败时的重试次数（默认 2 次）",
     )
     parser.add_argument(
         "--timeout",
         type=int,
         default=120,
-        help="request timeout in seconds (default: 120)",
+        help="请求超时时间（秒，默认 120）",
     )
     parser.add_argument(
         "--include-without-bbox",
         action="store_true",
-        help="include text items even if bbox is not found",
+        help="保留缺少边界框坐标的文本",
     )
 
 
@@ -136,42 +136,42 @@ def parse_args() -> argparse.Namespace:
         "--output-formats",
         type=parse_json_list,
         default=["markdown", "json"],
-        help='output formats as a JSON array, for example \'["markdown", "json"]\'',
+        help='输出格式（JSON 数组，必须包含 json），例如 \'["markdown", "json"]\'',
     )
 
     parser.add_argument(
         "--element-formats",
         type=parse_json_dict,
         default={},
-        help='element formats as a JSON object, for example \'{"image": "url", "formula": "latex", "table": "html"}\'',
+        help='元素格式（JSON 对象），例如 \'{"image": "url", "formula": "latex", "table": "html"}\'',
     )
     parser.add_argument(
         "--feature-config",
         type=parse_json_dict,
         default={},
-        help='feature config as a JSON object, for example \'{"enable_inline_image": true, "enable_table_image": true}\'',
+        help='功能配置（JSON 对象），例如 \'{"enable_inline_image": true, "enable_table_image": true}\'',
     )
     parser.add_argument(
         "--save-json",
         action="store_true",
-        help="also save SoMark outputs.json as *.json",
+        help="将 SoMark 返回的 outputs.json 字段另存为 *.json",
     )
     parser.add_argument(
         "--save-response",
         action="store_true",
-        help="also save raw SoMark response as *.somark.response.json",
+        help="将完整响应另存为 *.somark.response.json",
     )
     parser.add_argument(
         "--save-legacy-parsed",
         action="store_true",
-        help="also save legacy *.parsed.json (same content as *.text_bbox.json)",
+        help="另存一份旧版文件 *.parsed.json，内容与 *.text_bbox.json 相同",
     )
     parser.add_argument(
         "--base-url",
         type=str,
         default="",
-        help="SoMark API base URL (overrides SOMARK_BASE_URL env var), "
-        "e.g. https://somark.cn/api/v1 (mainland China) or https://somark.ai/api/v1 (outside)",
+        help="SoMark 官方 API 地址或已配置的私有化部署地址，"
+        "例如 https://somark.cn/api/v1（中国大陆）或 https://somark.ai/api/v1（海外）",
     )
     return parser.parse_args()
 
@@ -179,15 +179,15 @@ def parse_args() -> argparse.Namespace:
 def resolve_input_and_images(args: argparse.Namespace) -> tuple[Path, list[Path]]:
     input_value = args.file or args.dir
     if not input_value:
-        raise ValueError("请通过 -f 或 -d 指定输入路径")
+        raise ValueError("请使用 -f 指定图片文件，或使用 -d 指定图片目录。")
 
     input_path = Path(input_value).resolve()
     if not input_path.exists():
-        raise FileNotFoundError(f"输入路径不存在: {input_path}")
+        raise FileNotFoundError(f"找不到输入路径，请检查路径是否正确（{input_path}）。")
 
     if input_path.is_file():
         if input_path.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
-            raise ValueError(f"不支持的图片格式: {input_path.suffix}")
+            raise ValueError(f"不支持该图片格式（{input_path.suffix or '无扩展名'}）。支持的扩展名为 {', '.join(sorted(SUPPORTED_IMAGE_EXTENSIONS))}。")
         return input_path, [input_path]
 
     images = [
@@ -196,7 +196,7 @@ def resolve_input_and_images(args: argparse.Namespace) -> tuple[Path, list[Path]
         if path.is_file() and path.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
     ]
     if not images:
-        raise ValueError(f"目录中未找到支持的图片文件: {input_path}")
+        raise ValueError(f"目录 {input_path} 中未找到可解析的图片。支持的扩展名为 {', '.join(sorted(SUPPORTED_IMAGE_EXTENSIONS))}。")
     return input_path, images
 
 
@@ -252,15 +252,14 @@ def decode_response(payload: bytes) -> dict[str, Any]:
     try:
         response = json.loads(payload.decode("utf-8"))
     except ValueError as error:
-        raise RuntimeError("SoMark 响应不是合法 JSON") from error
+        raise RuntimeError("SoMark 返回的内容无法解析为 JSON，请核对服务地址。") from error
     if not isinstance(response, dict):
-        raise RuntimeError("SoMark 响应不是 JSON 对象")
+        raise RuntimeError("SoMark 返回的 JSON 结构有误，预期为对象。")
     return response
 
 
 def http_error(error: urllib.error.HTTPError) -> RuntimeError:
-    detail = error.read().decode("utf-8", errors="replace")
-    return RuntimeError(f"SoMark HTTP错误: {error.code} {error.reason}; body={detail}")
+    return RuntimeError(somark_auth.http_error_message(error.code))
 
 
 def call_somark_sync(
@@ -293,10 +292,10 @@ def call_somark_sync(
         except urllib.error.URLError as error:
             if attempt < retries:
                 continue
-            raise RuntimeError(f"SoMark 请求失败: {error.reason}") from error
+            raise RuntimeError(f"无法连接 SoMark 服务（{error.reason}）。请检查网络和服务地址。") from error
         return wait_for_result(somark, decode_response(payload), timeout)
 
-    raise RuntimeError("SoMark 请求失败: 超出重试次数")
+    raise RuntimeError("未能发送请求。请将 --retries 设为非负整数。")
 
 
 def unfinished_task_id(response: dict[str, Any]) -> str | None:
@@ -309,7 +308,7 @@ def unfinished_task_id(response: dict[str, Any]) -> str | None:
         return None
     status = str(data.get("status") or "").strip().lower()
     if status == "failed":
-        raise RuntimeError(f"SoMark 解析失败: task_id={task_id}")
+        raise RuntimeError(f"SoMark 解析失败（task_id={task_id}）。如需排查，请向技术支持提供任务编号。")
     return task_id if status in {"waiting", "queuing", "processing", "converting", "success"} else None
 
 
@@ -322,7 +321,7 @@ def wait_for_result(
         if task_id is None:
             return response
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"SoMark 解析超时: task_id={task_id}")
+            raise RuntimeError(f"等待解析结果超时（task_id={task_id}）。任务可能仍在执行，请先确认任务状态，避免重复提交。")
         time.sleep(interval)
 
         def build_body(credential: dict[str, str]) -> tuple[bytes, str]:
@@ -357,7 +356,7 @@ def extract_text_bbox_items(
 ) -> tuple[list[dict[str, Any]], int]:
     pages = raw_json.get("pages")
     if not isinstance(pages, list):
-        raise RuntimeError("SoMark 返回结果中 pages 结构无效")
+        raise RuntimeError("SoMark 返回的 pages 字段格式有误，无法读取文字坐标。")
 
     items: list[dict[str, Any]] = []
     for page in pages:
@@ -406,9 +405,9 @@ def build_outputs(
     output_formats: list[str],
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
     code = response.get("code")
-    message = response.get("message", "")
     if code not in (0, 200):
-        raise RuntimeError(f"SoMark 返回错误: code={code}, message={message}")
+        detail = f"（错误码 {code}）" if type(code) is int and 0 < code < 1000000 else ""
+        raise RuntimeError(f"SoMark 请求失败{detail}，请检查服务地址和解析参数。")
 
     data = response.get("data") or {}
     result = data.get("result") or {}
@@ -418,9 +417,9 @@ def build_outputs(
     markdown = outputs.get("markdown")
 
     if not isinstance(raw_json, dict):
-        raise RuntimeError("SoMark 返回结果缺少 outputs.json")
+        raise RuntimeError("SoMark 未返回有效的 outputs.json，无法提取文字坐标。")
     if "markdown" in output_formats and not isinstance(markdown, str):
-        raise RuntimeError("SoMark 返回结果缺少请求的输出格式: markdown")
+        raise RuntimeError("SoMark 未返回请求的 Markdown 内容，请确认当前服务支持此输出格式。")
 
     items, page_count = extract_text_bbox_items(
         raw_json=raw_json, include_without_bbox=include_without_bbox
@@ -465,13 +464,13 @@ def main() -> None:
 
     output_formats = [output_format.strip() for output_format in args.output_formats]
     if not output_formats:
-        raise ValueError("输出格式不能为空")
+        raise ValueError("请在 --output-formats 中至少指定一种输出格式。")
     for output_format in output_formats:
         if output_format not in SUPPORTED_OUTPUT_FORMATS:
             supported = ", ".join(sorted(SUPPORTED_OUTPUT_FORMATS))
-            raise ValueError(f"不支持的输出格式: {output_format}，仅支持: {supported}")
+            raise ValueError(f"--output-formats 不支持 {output_format}。可选格式为 {supported}。")
     if "json" not in output_formats:
-        raise ValueError("image-parser 的 --output-formats 必须包含 json，以生成坐标结果")
+        raise ValueError("提取文字坐标需要 JSON 数据，请在 --output-formats 中包含 json。")
 
 
 
@@ -480,24 +479,24 @@ def main() -> None:
     for key, value in element_formats.items():
         if key not in SUPPORTED_ELEMENT_FORMATS:
             supported = ", ".join(SUPPORTED_ELEMENT_FORMATS.keys())
-            raise ValueError(f"不支持的元素格式: {key}，仅支持: {supported}")
+            raise ValueError(f"--element-formats 不支持字段 {key}。可用字段为 {supported}。")
         if not isinstance(value, str):
             raise ValueError(
-                f"元素格式 {key} 的值必须是字符串，当前值: {value}, 类型: {type(value)}"
+                f"--element-formats 中的 {key} 必须是字符串，请用双引号括起字段值。"
             )
         if value not in SUPPORTED_ELEMENT_FORMATS[key]:
             supported = ", ".join(SUPPORTED_ELEMENT_FORMATS[key])
-            raise ValueError(f"元素格式 {key} 不支持值: {value}，仅支持: {supported}")
+            raise ValueError(f"--element-formats 中的 {key} 不支持 {value}。可选值为 {supported}。")
 
     feature_config = SUPPORTED_FEATURE_CONFIGS.copy()
     feature_config.update(args.feature_config)
     for key, value in feature_config.items():
         if key not in SUPPORTED_FEATURE_CONFIGS:
             supported = ", ".join(SUPPORTED_FEATURE_CONFIGS.keys())
-            raise ValueError(f"不支持的功能配置: {key}，仅支持: {supported}")
+            raise ValueError(f"--feature-config 不支持字段 {key}。可用字段为 {supported}。")
         if not isinstance(value, bool):
             raise ValueError(
-                f"功能配置 {key} 的值必须是布尔值，当前值: {value}, 类型: {type(value)}"
+                f"--feature-config 中的 {key} 仅支持 true 或 false，请勿添加引号。"
             )
 
     # 字符级回溯：只在开启时发送；chars 只在 JSON 里，开启时一并请求 json

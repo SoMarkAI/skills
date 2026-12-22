@@ -69,17 +69,17 @@ def parse_json_list(value: str) -> list[str]:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(f"数组参数必须是合法 JSON: {exc}") from exc
+        raise argparse.ArgumentTypeError(f"JSON 数组格式有误，请检查第 {exc.lineno} 行第 {exc.colno} 列附近的内容。") from exc
 
     if not isinstance(parsed, list):
         raise argparse.ArgumentTypeError(
-            '数组参数必须是 JSON 数组，例如 \'["markdown", "json"]\''
+            '请使用 JSON 数组指定输出格式，例如 \'["markdown", "json"]\''
         )
 
     normalized: list[str] = []
     for item in parsed:
         if not isinstance(item, str) or not item.strip():
-            raise argparse.ArgumentTypeError("数组参数中的每一项都必须是非空字符串")
+            raise argparse.ArgumentTypeError("请为每个输出格式提供非空字符串，例如 \"markdown\" 或 \"json\"。")
         normalized.append(item.strip())
 
     return normalized
@@ -89,16 +89,16 @@ def parse_json_dict(value: str) -> dict[str, Any]:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(f"字典参数必须是合法 JSON: {exc}") from exc
+        raise argparse.ArgumentTypeError(f"JSON 对象格式有误，请检查第 {exc.lineno} 行第 {exc.colno} 列附近的内容。") from exc
 
     if not isinstance(parsed, dict):
         raise argparse.ArgumentTypeError(
-            '字典参数必须是 JSON 对象，例如 \'{"image": "url"}\''
+            "请使用 JSON 对象，并用双引号括起字段名。"
         )
 
     for key, item in parsed.items():
         if isinstance(item, str) and not item.strip():
-            raise argparse.ArgumentTypeError(f"字典参数中的字段 '{key}' 不能为空字符串")
+            raise argparse.ArgumentTypeError(f"字段 {key} 的值不能为空。请提供有效值或移除该字段。")
         if isinstance(item, str):
             parsed[key] = item.strip()
 
@@ -121,25 +121,25 @@ def parse_args() -> argparse.Namespace:
         "--output-formats",
         type=parse_json_list,
         default=["markdown", "json"],
-        help='输出格式，传 JSON 数组，例如 \'["markdown", "json"]\'',
+        help='输出格式（JSON 数组），例如 \'["markdown", "json"]\'',
     )
     parser.add_argument(
         "--element-formats",
         type=parse_json_dict,
         default=DEFAULT_ELEMENT_FORMATS,
-        help='元素格式，传 JSON 对象，例如 \'{"image": "url", "formula": "latex", "table": "html"}\'',
+        help='元素格式（JSON 对象），例如 \'{"image": "url", "formula": "latex", "table": "html"}\'',
     )
     parser.add_argument(
         "--feature-config",
         type=parse_json_dict,
         default=DEFAULT_FEATURE_CONFIGS,
-        help='功能配置，传 JSON 对象，例如 \'{"enable_inline_image": true, "enable_table_image": true}\'',
+        help='功能配置（JSON 对象），例如 \'{"enable_inline_image": true, "enable_table_image": true}\'',
     )
     parser.add_argument(
         "--base-url",
         type=str,
         default="",
-        help="SoMark API base URL（覆盖 SOMARK_BASE_URL 环境变量），"
+        help="SoMark 官方 API 地址或已配置的私有化部署地址，"
         "例如 https://somark.cn/api/v1（中国大陆）或 https://somark.ai/api/v1（海外）",
     )
     return parser.parse_args()
@@ -148,11 +148,11 @@ def parse_args() -> argparse.Namespace:
 def resolve_input_paths(args: argparse.Namespace) -> tuple[Path, list[Path]]:
     input_path = Path(args.file or args.dir).resolve()
     if not input_path.exists():
-        raise FileNotFoundError(f"路径不存在: {input_path}")
+        raise FileNotFoundError(f"找不到输入路径，请检查路径是否正确（{input_path}）。")
 
     if input_path.is_file():
         if input_path.suffix.lower() not in SUPPORTED_FORMATS:
-            raise ValueError(f"不支持的文件格式: {input_path.suffix}")
+            raise ValueError(f"不支持该文件格式（{input_path.suffix or '无扩展名'}）。支持的扩展名为 {', '.join(sorted(SUPPORTED_FORMATS))}。")
         return input_path, [input_path]
 
     files_list = sorted(
@@ -164,18 +164,18 @@ def resolve_input_paths(args: argparse.Namespace) -> tuple[Path, list[Path]]:
         key=lambda path: path.name,
     )
     if not files_list:
-        raise ValueError(f"未找到支持的文件: {input_path}")
+        raise ValueError(f"目录 {input_path} 中未找到可解析的文件。支持的扩展名为 {', '.join(sorted(SUPPORTED_FORMATS))}。")
     return input_path, files_list
 
 
 def normalize_output_formats(output_formats: list[str]) -> list[str]:
     normalized = [output_format.strip() for output_format in output_formats]
     if not normalized:
-        raise ValueError("输出格式不能为空")
+        raise ValueError("请在 --output-formats 中至少指定一种输出格式。")
     for output_format in normalized:
         if output_format not in SUPPORTED_OUTPUT_FORMATS:
             supported = ", ".join(sorted(SUPPORTED_OUTPUT_FORMATS))
-            raise ValueError(f"不支持的输出格式: {output_format}，仅支持: {supported}")
+            raise ValueError(f"--output-formats 不支持 {output_format}。可选格式为 {supported}。")
     return normalized
 
 
@@ -186,14 +186,14 @@ def normalize_element_formats(element_formats: dict[str, Any]) -> dict[str, str]
     for key, value in normalized.items():
         if key not in SUPPORTED_ELEMENT_FORMATS:
             supported = ", ".join(SUPPORTED_ELEMENT_FORMATS.keys())
-            raise ValueError(f"不支持的元素格式: {key}，仅支持: {supported}")
+            raise ValueError(f"--element-formats 不支持字段 {key}。可用字段为 {supported}。")
         if not isinstance(value, str):
             raise ValueError(
-                f"元素格式 {key} 的值必须是字符串，当前值: {value}, 类型: {type(value)}"
+                f"--element-formats 中的 {key} 必须是字符串，请用双引号括起字段值。"
             )
         if value not in SUPPORTED_ELEMENT_FORMATS[key]:
             supported = ", ".join(SUPPORTED_ELEMENT_FORMATS[key])
-            raise ValueError(f"元素格式 {key} 不支持值: {value}，仅支持: {supported}")
+            raise ValueError(f"--element-formats 中的 {key} 不支持 {value}。可选值为 {supported}。")
 
     return normalized
 
@@ -205,10 +205,10 @@ def normalize_feature_config(feature_config: dict[str, Any]) -> dict[str, bool]:
     for key, value in normalized.items():
         if key not in DEFAULT_FEATURE_CONFIGS:
             supported = ", ".join(DEFAULT_FEATURE_CONFIGS.keys())
-            raise ValueError(f"不支持的功能配置: {key}，仅支持: {supported}")
+            raise ValueError(f"--feature-config 不支持字段 {key}。可用字段为 {supported}。")
         if not isinstance(value, bool):
             raise ValueError(
-                f"功能配置 {key} 的值必须是布尔值，当前值: {value}, 类型: {type(value)}"
+                f"--feature-config 中的 {key} 仅支持 true 或 false，请勿添加引号。"
             )
 
     return normalized
@@ -228,7 +228,7 @@ async def submit_task(
         data = aiohttp.FormData(quote_fields=False)
         filename = file_path.name
         if "\r" in filename or "\n" in filename:
-            raise ValueError(f"非法文件名（包含换行符）: {filename!r}")
+            raise ValueError("文件名中含有换行符，请重命名后重试。")
         data.add_field("file", file_path.read_bytes(), filename=filename)
         for output_format in output_formats:
             data.add_field("output_formats", output_format)
@@ -239,7 +239,7 @@ async def submit_task(
     body = await somark.post(session, "/parse/async", build_form)
     task_id = (body.get("data") or {}).get("task_id")
     if not task_id:
-        raise RuntimeError(f"响应中缺少 task_id: {body}")
+        raise RuntimeError("SoMark 未返回任务编号（task_id），无法查询解析进度。请检查服务地址和接口版本。")
     return task_id
 
 
@@ -262,12 +262,12 @@ async def poll_task(
         data = body.get("data") or {}
         status = data.get("status")
         if status == "FAILED":
-            raise RuntimeError(f"SoMark 任务失败: {data}")
+            raise RuntimeError(f"SoMark 解析失败（task_id={task_id}）。如需排查，请向技术支持提供任务编号。")
         if status == "SUCCESS":
             # 保留完整 API 响应：code、message 和 data（含任务元数据与 result）。
             return body
 
-    raise RuntimeError(f"任务轮询超时: task_id={task_id}")
+    raise RuntimeError(f"等待解析结果超时（task_id={task_id}）。任务可能仍在执行，请先确认任务状态，避免重复提交。")
 
 
 def get_task_data(api_response: dict[str, Any]) -> dict[str, Any]:
@@ -298,10 +298,10 @@ def extract_metadata(api_response: dict[str, Any]) -> tuple[int, int]:
 
 def validate_requested_outputs(outputs: dict[str, Any], output_formats: list[str]) -> None:
     if not isinstance(outputs, dict):
-        raise RuntimeError("SoMark 返回结果中的 outputs 不是对象")
+        raise RuntimeError("SoMark 返回的 outputs 字段格式有误，无法读取解析结果。")
     missing = [name for name in output_formats if outputs.get(name) is None]
     if missing:
-        raise RuntimeError(f"SoMark 返回结果缺少请求的输出格式: {', '.join(missing)}")
+        raise RuntimeError(f"SoMark 未返回请求的输出（{', '.join(missing)}）。请确认当前服务支持所选输出格式。")
 
 
 def save_outputs(
@@ -319,13 +319,13 @@ def save_outputs(
 
     if md_content:
         md_path.write_text(md_content, encoding="utf-8")
-        print(f"  Markdown 已保存: {md_path}")
+        print(f"  Markdown 已保存：{md_path}")
 
     if has_json_output:
         json_path.write_text(
             json.dumps(api_response, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        print(f"  完整 JSON 已保存: {json_path}")
+        print(f"  完整 JSON 已保存：{json_path}")
 
    
 
@@ -350,11 +350,11 @@ async def process_file_async(
     element_formats: dict[str, str],
     feature_config: dict[str, bool],
 ) -> dict[str, Any]:
-    print(f"\n开始解析: {file_path.name}")
+    print(f"\n开始解析：{file_path.name}")
     start_time = time.time()
 
     try:
-        print("  提交解析任务...")
+        print("  正在提交解析任务…")
         task_id = await submit_task(
             session,
             somark,
@@ -363,7 +363,7 @@ async def process_file_async(
             element_formats,
             feature_config,
         )
-        print(f"  等待结果 (task_id={task_id})...")
+        print(f"  正在等待解析结果（task_id={task_id}）")
         api_response = await poll_task(session, somark, task_id)
         outputs = get_outputs(api_response)
         validate_requested_outputs(outputs, output_formats)
@@ -372,13 +372,13 @@ async def process_file_async(
         entry = save_outputs(output_dir, file_path, api_response)
         entry["elapsed_seconds"] = elapsed
 
-        print(f"  页数: {entry['page_count']}")
-        print(f"  Token 数: {entry['token_count']}")
-        print(f"  耗时: {elapsed} 秒")
+        print(f"  页数：{entry['page_count']}")
+        print(f"  Token 数：{entry['token_count']}")
+        print(f"  耗时：{elapsed} 秒")
         return entry
     except Exception as exc:
         elapsed = round(time.time() - start_time, 2)
-        print(f"  解析失败: {exc}")
+        print(f"  文件处理失败：{exc}")
         return {
             "status": "failed",
             "file": str(file_path),
@@ -415,7 +415,7 @@ async def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"找到 {len(files_list)} 个文件待处理")
-    print(f"输出目录: {output_dir}")
+    print(f"输出目录：{output_dir}")
 
     results: list[dict[str, Any]] = []
     async with aiohttp.ClientSession() as session:

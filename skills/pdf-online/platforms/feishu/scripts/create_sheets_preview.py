@@ -22,7 +22,7 @@ def find_lark_cli() -> str:
         resolved = shutil.which(candidate)
         if resolved:
             return resolved
-    raise FileNotFoundError("lark-cli is not available on PATH")
+    raise FileNotFoundError("Cannot find lark-cli. Check the installation and PATH.")
 
 
 def _json_response(output: str) -> Mapping[str, Any]:

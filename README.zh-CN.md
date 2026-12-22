@@ -20,7 +20,7 @@ npx skills add https://github.com/SoMarkAI/skills
 | ----------------------------- | ----------------------------------------------------------------------------------------------- |
 | **somark-document-parser**    | 将 PDF、Word、PowerPoint、图片解析为结构化 Markdown、JSON 格式                                  |
 | **pdf-online**                | 使用 SoMark 解析一次文档，并发布为可编辑的飞书、钉钉或 Notion 文档、电子表格、数据表或数据库    |
-| **PDF 文字层恢复** (`somark-pdf-text-layer`) | 为扫描 PDF 添加可搜索、可复制的文字层，保留原页面外观 |
+| **PDF 文字层恢复** | 为扫描 PDF 添加可搜索、可复制的文字层，保留原页面外观 |
 | **image-parser**              | 图片 OCR 基础能力，输出文本及精确坐标（OCR + 位置感知）                                         |
 | **illustrations-local-storage** | 将 SoMark Markdown 中的远程图片持久化为顺序命名的本地 JPEG，并改写 Markdown 图片引用            |
 | **get-catalog-tree**          | 提取文档标题层级并生成可复用的嵌套目录 JSON，保留页码与源内容块索引                              |
@@ -40,12 +40,18 @@ npx skills add https://github.com/SoMarkAI/skills
 
 image-parser skill 进一步提供每个文本块在原图上的像素坐标，支持字段提取、区域定位和文档自动化等场景。
 
-**支持格式：**
+**支持的输入格式**
 
-| 类型 | 格式                                             |
-| ---- | ------------------------------------------------ |
-| 文档 | PDF, DOC, DOCX, PPT, PPTX                        |
-| 图片 | PNG, JPG, JPEG, BMP, TIFF, WEBP, HEIC, HEIF, GIF |
+| 文件类型 | 扩展名 | 适用技能 |
+| --- | --- | --- |
+| PDF | PDF | 除 `image-parser` 外的所有解析技能 |
+| Word | DOC、DOCX | 除 `image-parser` 和 `pitch-screener` 外的所有解析技能 |
+| PowerPoint | PPT、PPTX | `somark-document-parser`、`get-catalog-tree`、`document-diff`、`pitch-screener` |
+| Excel | XLS、XLSX、XLSM | 仅 `get-catalog-tree` |
+| 常见图片 | PNG、JPG、JPEG、BMP、TIFF、WEBP、HEIC、HEIF、GIF | 所有解析技能 |
+| 其他图片 | JP2、DIB、PPM、PGM、PBM、XPM、TGA、DDS、XBM | `somark-document-parser`、`get-catalog-tree` |
+
+上表适用于直接调用 SoMark API 的 10 个解析技能。使用 OXR 免费服务时，脚本仅接受 PDF、PNG、JPG、JPEG、BMP、TIFF、WEBP，且仍受各技能的格式限制。TIFF 图片请使用 `.tiff` 扩展名。
 
 **触发示例：**
 
@@ -78,7 +84,7 @@ image-parser skill 进一步提供每个文本块在原图上的像素坐标，�
 
 - 页面方向不对时，请在解析前就说明：同一个文件重新解析会再次消耗额度。
 - 支持的 Skill：`somark-document-parser`、`image-parser`、`document-diff`、`contract-reviewer`、`resume-parser`、`tender-analyzer`、`paper-digest`、`financial-report-analyzer`、`pitch-screener`。
-- 免费档不支持这两个功能：打开后会被忽略，文档照常解析。需要时请使用官方 API。
+- OXR 免费服务不支持这两个功能：打开后会被忽略，文档照常解析。需要时请使用官方 API。
 - 私有部署需要自身支持这两个功能。
 
 ---
@@ -91,13 +97,15 @@ image-parser skill 进一步提供每个文本块在原图上的像素坐标，�
 
 ```bash
 pip install keyring
-python somark_auth.py login --region cn   # 中国大陆（somark.cn）
-python somark_auth.py login --region ai   # 中国大陆以外（somark.ai）
+python somark_auth.py login --region cn       # 中国大陆（somark.cn）
+python somark_auth.py login --region global   # 中国大陆以外（somark.ai）
 ```
 
 `python somark_auth.py usage` 查看剩余页数和各项目用量，`python somark_auth.py status` 查看当前使用的登录，`python somark_auth.py logout` 撤销登录。登录只保存在系统凭据库（Windows 凭据管理器、macOS 钥匙串、Secret Service），不会写入文件。
 
 **没有浏览器或系统凭据库的环境**（容器、CI）：在 [somark.cn](https://somark.cn) 或 [somark.ai](https://somark.ai) 创建 API Key，在终端或 Agent 设置中配置环境变量 `SOMARK_API_KEY`。登录和 API Key 同时存在时，使用后配置的那一个。
+
+**私有部署**请先用 `python somark_auth.py use private --url https://your-host/api/v1` 或 `SOMARK_BASE_URL` 配置可信的 HTTPS 地址。`--base-url` 不能临时指定其他私有服务。切换后请把私有服务的密钥改配到 `SOMARK_PRIVATE_API_KEY`，仅官方服务使用 `SOMARK_API_KEY`。私有服务免密时请取消这两个密钥变量。仅本机回环地址支持 HTTP。解析请求不跟随重定向，单次响应上限为 128 MiB。
 
 **免费额度：** SoMark 提供免费解析额度：
 - 中国大陆：前往 [购买页面](https://somark.cn/workbench/purchase)

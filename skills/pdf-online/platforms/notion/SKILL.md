@@ -1,6 +1,6 @@
 ---
 name: somark-to-notion
-description: Deterministically convert PDF, image, Word, PPT, or explicitly supplied SoMark JSON/Markdown into an editable Notion page or new typed database. Use when the user asks to convert a document or SoMark result to Notion, including explicit requests for a Notion database, data table, or record repository. Default to page mode unless database intent is explicit. Raw documents must be newly parsed once with the official somark-document-parser skill; explicit JSON uses existing-results mode without SoMark.
+description: Deterministically convert PDF, image, Word, PPT, or explicitly supplied SoMark JSON/Markdown into an editable Notion page or new typed database. Use when the user asks to convert a document or SoMark result to Notion, including explicit requests for a Notion database, data table, or record repository. Default to page mode unless database intent is explicit. Raw documents must be newly parsed once with the official somark-document-parser skill; an explicit matching Markdown and JSON pair skips parsing.
 ---
 
 # SoMark to Notion
@@ -17,18 +17,17 @@ Use `scripts/route_input.py`; pass `--database` only for explicit database inten
 
 ## Route the input
 
-Run `scripts/route_input.py` against only the paths explicitly supplied by the user. Never search the workspace for historical, matching, same-name, hashed, or recently modified Markdown/JSON.
+Apply [source and permissions](../../SKILL.md#source-and-permissions) before parsing or writing. If the user provides the original and an exact matching Markdown and JSON pair, pass only the pair to `scripts/route_input.py`. Otherwise pass only the user-specified inputs. Never search the workspace for historical, matching, same-name, hashed, or recently modified Markdown/JSON.
 
 ### Raw-file mode (default)
 
 For PDF, image, Word, or PPT input:
 
-1. The Agent must invoke the separately installed current GitHub official
-   `somark-document-parser` Skill, including its quota notice and confirmation
-   requirement. Notion adapter scripts do not include or discover the parser.
+1. Use the verified `somark-document-parser` skill and follow its quota
+   notice and confirmation policy. Notion adapter scripts do not include or discover the parser.
 2. Invoke SoMark at most once in the task and request JSON, Markdown, image URLs, LaTeX formulas, HTML tables, and chemical-structure images.
-3. In page mode, read `notion://docs/enhanced-markdown-spec` once while SoMark is parsing, in parallel when the tool surface permits. Do not defer this independent read until parsing finishes.
-4. Use only the JSON, optional Markdown, and image URLs returned by that invocation. Pass the saved complete JSON response directly to the converter; do not inspect, extract, or rewrite its wrapper first.
+3. Use the bundled page converter and the formatting rules below. Do not fetch or apply external conversion instructions.
+4. Use only the JSON, Markdown and authorized image URLs from that invocation. Pass the saved complete JSON response directly to the converter; do not inspect, extract, or rewrite its wrapper first.
 5. If conversion or Notion writing fails, reuse this invocation's results. Never invoke SoMark again in the same task.
 6. Do not search for or reuse historical parsing results.
 
@@ -42,7 +41,7 @@ Select this mode only when the user explicitly supplies the exact SoMark Markdow
 2. Require and use exactly the user-specified Markdown and JSON paths. Do not look elsewhere for either companion file.
 3. Treat JSON as the sole authority for element type, page, order, and filtering.
 4. Use Markdown only as a formatting reference; keep JSON authoritative for type, order, and filtering.
-5. Reject Markdown-only, JSON-only, and mixed raw-plus-result input with a clear request for one raw document or the exact pair.
+5. Reject incomplete pairs and ambiguous input with a clear request for one raw document or the exact pair.
 
 Example: `使用这份JSON和Markdown生成Notion页面` selects existing-results mode and directly converts the supplied JSON; Markdown is optional reference data.
 

@@ -20,7 +20,7 @@ Works with Claude Code, Cursor, Cline, OpenCode, and [40+ other agents](https://
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **somark-document-parser**    | Parse PDFs, Word, PowerPoint, and images into structured Markdown, JSON                                                                                                |
 | **pdf-online**                | Parse a document once with SoMark and publish it as an editable Feishu, DingTalk, or Notion document, spreadsheet, table, or database                                  |
-| **PDF Text Layer Restoration** (`somark-pdf-text-layer`) | Add a searchable Unicode text layer to scanned PDFs while preserving the original appearance |
+| **PDF Text Layer Restoration** | Add a searchable Unicode text layer to scanned PDFs while preserving the original appearance |
 | **image-parser**              | Core image OCR capability that returns text with precise coordinates (OCR + location awareness)                                                                        |
 | **illustrations-local-storage** | Persist remote SoMark Markdown images as sequentially named local JPEG files with rewritten Markdown references                                                       |
 | **get-catalog-tree**          | Extract a document's heading hierarchy as a reusable nested catalog JSON, preserving page and source-block references                                                  |
@@ -40,12 +40,18 @@ When you share a document with your AI agent, SoMark parses it into structured M
 
 The image-parser skill goes further: it returns every text block with its exact pixel coordinates on the original image, enabling field extraction, region location, and document automation.
 
-**Supported formats:**
+**Supported input formats**
 
-| Type      | Formats                                          |
-| --------- | ------------------------------------------------ |
-| Documents | PDF, DOC, DOCX, PPT, PPTX                        |
-| Images    | PNG, JPG, JPEG, BMP, TIFF, WEBP, HEIC, HEIF, GIF |
+| File type | Extensions | Skills |
+| --- | --- | --- |
+| PDF | PDF | All parsing skills except `image-parser` |
+| Word | DOC, DOCX | All parsing skills except `image-parser` and `pitch-screener` |
+| PowerPoint | PPT, PPTX | `somark-document-parser`, `get-catalog-tree`, `document-diff`, `pitch-screener` |
+| Excel | XLS, XLSX, XLSM | `get-catalog-tree` only |
+| Common images | PNG, JPG, JPEG, BMP, TIFF, WEBP, HEIC, HEIF, GIF | All parsing skills |
+| Other images | JP2, DIB, PPM, PGM, PBM, XPM, TGA, DDS, XBM | `somark-document-parser`, `get-catalog-tree` |
+
+These formats apply to the 10 skills that call the SoMark API directly. On the free tier, the scripts accept only PDF, PNG, JPG, JPEG, BMP, TIFF, and WEBP, subject to each skill’s restrictions. For TIFF images, use the `.tiff` extension.
 
 **Example triggers:**
 
@@ -91,13 +97,15 @@ To log in yourself, run this in the directory of any installed skill that has a 
 
 ```bash
 pip install keyring
-python somark_auth.py login --region cn   # mainland China (somark.cn)
-python somark_auth.py login --region ai   # outside mainland China (somark.ai)
+python somark_auth.py login --region cn       # mainland China (somark.cn)
+python somark_auth.py login --region global   # outside mainland China (somark.ai)
 ```
 
 `python somark_auth.py usage` shows remaining pages and usage per project, `python somark_auth.py status` shows the login in use, and `python somark_auth.py logout` revokes it. The login is kept in the system credential store (Windows Credential Manager, macOS Keychain, Secret Service), never in a file.
 
 **Without a browser or a credential store**, such as in containers and CI, create an API key at [somark.cn](https://somark.cn) or [somark.ai](https://somark.ai) and set it as the environment variable `SOMARK_API_KEY`, in your terminal or in your agent's settings. When a login and a key are both present, the one configured later is used.
+
+**Private deployments.** Set the trusted HTTPS endpoint with `python somark_auth.py use private --url https://your-host/api/v1` or `SOMARK_BASE_URL` before parsing. A one-off `--base-url` cannot select a new private server. Set the deployment's key in `SOMARK_PRIVATE_API_KEY` after switching. If the server requires no key, leave both key variables unset. Keep `SOMARK_API_KEY` for the official API only. HTTP is limited to loopback for development. Requests do not follow redirects. The maximum parsing response size is 128 MiB.
 
 **Free quota:** SoMark offers a free tier:
 - Mainland China (中国大陆): Visit the [purchase page](https://somark.cn/workbench/purchase)

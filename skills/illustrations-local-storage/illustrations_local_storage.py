@@ -155,19 +155,19 @@ def _write_utf8(path: Path, content: str) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "下载 SoMark Markdown 中的远程图片，并把图片 URL 改为本地相对路径。"
+            "下载 SoMark Markdown 文档中的远程图片，并将图片链接替换为本地相对路径。"
         )
     )
     parser.add_argument(
         "input",
         type=Path,
-        help="官网导出的 Markdown 文件，或包含 Markdown 的目录",
+        help="SoMark 导出的 .md 或 .markdown 文件，或包含这些文件的目录",
     )
     parser.add_argument(
         "-o",
         "--output-dir",
         type=Path,
-        help="输出目录；单文件默认使用原 Markdown 文件名，目录输入沿用批量输出规则",
+        help="输出目录。单文件默认按文件名创建目录，批量处理时每份文档单独创建目录，均包含 main.md 和 images/",
     )
     parser.add_argument(
         "--workers",
@@ -198,7 +198,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         default=[],
         metavar="HOST",
-        help="只下载指定域名，可重复传入；默认不限制域名",
+        help="仅下载指定域名及其子域名下的图片。可多次指定，默认不限制域名",
     )
     parser.add_argument(
         "--force",
@@ -281,7 +281,7 @@ def _normalize_allowed_hosts(hosts: Iterable[str]) -> set[str]:
     for host in hosts:
         value = host.strip().lower().rstrip(".")
         if not value or "://" in value or "/" in value:
-            raise LocalizationError(f"无效的 --allowed-host：{host!r}，请只填写域名")
+            raise LocalizationError("--allowed-host 仅接受域名，例如 images.example.com。请移除协议和路径后重试。")
         normalized.add(value)
     return normalized
 
@@ -301,7 +301,7 @@ def _download_once(
     allowed_hosts: set[str],
 ) -> DownloadResult:
     if not _host_is_allowed(url, allowed_hosts):
-        raise LocalizationError(f"图片域名不在允许列表中：{url}")
+        raise LocalizationError(f"图片域名不在 --allowed-host 允许列表中：{url}")
 
     request = urllib.request.Request(
         url,
@@ -314,7 +314,7 @@ def _download_once(
         with urllib.request.urlopen(request, timeout=timeout) as response:
             final_url = response.geturl()
             if not _host_is_allowed(final_url, allowed_hosts):
-                raise LocalizationError(f"图片重定向到了未允许的域名：{final_url}")
+                raise LocalizationError(f"图片重定向后的域名不在 --allowed-host 允许列表中：{final_url}")
             content_type = response.headers.get_content_type().lower()
             content_length = response.headers.get("Content-Length")
             if content_length:
@@ -324,7 +324,7 @@ def _download_once(
                     declared_size = 0
                 if declared_size > max_bytes:
                     raise LocalizationError(
-                        f"图片超过大小限制（{declared_size} bytes）：{url}"
+                        f"图片大小（{declared_size} 字节）超过 --max-image-mb 设置的上限（{max_bytes} 字节）：{url}"
                     )
 
             size = 0
@@ -339,28 +339,28 @@ def _download_once(
                     size += len(chunk)
                     if size > max_bytes:
                         raise LocalizationError(
-                            f"图片超过大小限制（>{max_bytes} bytes）：{url}"
+                            f"图片大小超过 --max-image-mb 设置的上限（{max_bytes} 字节）：{url}"
                         )
                     output.write(chunk)
     except LocalizationError:
         raise
 
     if size == 0:
-        raise LocalizationError(f"下载到了空文件：{url}")
+        raise LocalizationError(f"图片内容为空，请检查链接是否有效：{url}")
     detected_extension = _detect_image_extension(first_chunk)
     if content_type.startswith("image/"):
         if detected_extension is None:
             raise LocalizationError(
-                f"图片 URL 的响应无法识别为有效图片（Content-Type: {content_type}）：{url}"
+                f"无法识别下载的图片格式（Content-Type: {content_type}）：{url}"
             )
     elif content_type in AMBIGUOUS_IMAGE_CONTENT_TYPES:
         if detected_extension is None:
             raise LocalizationError(
-                f"图片 URL 返回的二进制内容不是可识别图片：{url}"
+                f"无法识别图片格式，请确认链接指向图片文件：{url}"
             )
     else:
         raise LocalizationError(
-            f"图片 URL 返回了非图片内容（Content-Type: {content_type}）：{url}"
+            f"链接返回了非图片内容，请检查链接和访问权限（Content-Type: {content_type}）：{url}"
         )
     return DownloadResult(url, temp_path, content_type, size)
 
@@ -501,7 +501,7 @@ def _assign_filenames(
 def _convert_to_jpeg(source: Path, destination: Path, url: str) -> None:
     if Image is None or ImageOps is None:
         raise LocalizationError(
-            '缺少 Pillow；请先执行：python -m pip install "Pillow>=9.4.0,<11.0.0"'
+            '缺少图片处理依赖 Pillow，请先运行 python -m pip install "Pillow>=9.4.0,<11.0.0"'
         )
 
     try:
@@ -560,7 +560,7 @@ def _validate_image_dir(value: str) -> PurePosixPath:
     normalized = value.replace("\\", "/").strip("/")
     path = PurePosixPath(normalized)
     if not normalized or path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
-        raise LocalizationError("--image-dir 必须是输出目录内的安全相对路径")
+        raise LocalizationError("请使用输出目录下的相对路径作为图片目录，例如 images")
     return path
 
 
@@ -622,7 +622,7 @@ def localize_markdown(
     if not urls:
         if output_markdown.exists() and output_markdown.read_text(encoding="utf-8") != markdown and not force:
             raise LocalizationError(
-                f"输出 Markdown 已存在且内容不同：{output_markdown}；如需覆盖请加 --force"
+                f"已有 Markdown 文件内容不同，请用 -o 指定其他目录，或用 --force 覆盖：{output_markdown}"
             )
         _write_utf8(output_markdown, markdown)
         return LocalizationResult(output_markdown, output_image_dir, 0, 0, 0, 0)
@@ -674,7 +674,7 @@ def localize_markdown(
             existing = output_markdown.read_text(encoding="utf-8")
             if existing != rewritten and not force:
                 raise LocalizationError(
-                    f"输出 Markdown 已存在且内容不同：{output_markdown}；如需覆盖请加 --force"
+                    f"已有 Markdown 文件内容不同，请用 -o 指定其他目录，或用 --force 覆盖：{output_markdown}"
                 )
 
         reused = 0
@@ -687,7 +687,7 @@ def localize_markdown(
                     continue
                 if not force:
                     raise LocalizationError(
-                        f"图片文件已存在且内容不同：{destination}；如需覆盖请加 --force"
+                        f"已有图片文件内容不同，请用 -o 指定其他目录，或用 --force 覆盖：{destination}"
                     )
 
         for url in urls:
@@ -738,7 +738,7 @@ def localize_directory(
     if not input_dir.is_dir():
         raise LocalizationError(f"输入目录不存在：{input_dir}")
     if _path_is_within(output_dir, input_dir):
-        raise LocalizationError("批量输出目录不能位于输入目录内部，避免重复处理输出文件")
+        raise LocalizationError("为避免重复处理，请用 -o 指定输入目录以外的输出目录。")
     allowed_hosts = tuple(allowed_hosts)
 
     markdown_files = sorted(
@@ -762,7 +762,7 @@ def localize_directory(
         previous = package_owners.get(package_key)
         if previous is not None:
             raise LocalizationError(
-                "批量输入包含会映射到同一输出目录的文件："
+                "以下文件的输出目录相同，请重命名其中一个文件后重试："
                 f"{previous} 和 {input_path}"
             )
         package_owners[package_key] = input_path

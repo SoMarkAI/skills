@@ -1,5 +1,5 @@
 ---
-name: somark-pdf-text-layer
+name: pdf-text-layer-restoration
 description: Add a searchable Unicode text layer to scanned or mixed PDFs with SoMark while preserving the original appearance. Accepts one PDF or a folder of PDFs and skips files with a usable, complete text layer. Use for scan OCR, searchable PDFs, and repeated-value source positioning.
 metadata:
   version: "1.4.0"

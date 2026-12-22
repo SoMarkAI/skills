@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from hashlib import sha256
 import json
 import re
 import shutil
@@ -14,8 +13,11 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+
+from prepare_sheets_payload import build_asset_index, local_asset_for_url
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from secure_images import download_remote_image, stage_local_image
 
 
 RETRYABLE_MARKERS = (
@@ -25,26 +27,6 @@ RETRYABLE_MARKERS = (
     "too many requests",
 )
 
-IMAGE_EXTENSIONS = {
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".gif",
-    ".bmp",
-    ".tif",
-    ".tiff",
-    ".webp",
-    ".heic",
-}
-IMAGE_CONTENT_TYPE_EXTENSIONS = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/bmp": ".bmp",
-    "image/tiff": ".tiff",
-    "image/webp": ".webp",
-    "image/heic": ".heic",
-}
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
 CELL_RANGE_RE = re.compile(r"^([A-Z]+)([1-9]\d*):([A-Z]+)([1-9]\d*)$")
 
@@ -59,73 +41,53 @@ def write_json(path: Path, payload: Any) -> None:
     )
 
 
-def download_remote_image(
-    reference: str,
-    destination_dir: Path,
-    *,
-    timeout: float = 30.0,
-    max_bytes: int = MAX_IMAGE_BYTES,
-) -> Path:
-    """Download one SoMark image URL for the post-preview image stage."""
+def local_match(image: dict[str, Any], assets: dict[str, str]) -> Path | None:
+    # Never use the paths stored in the manifest as file access permissions.
+    if assets:
+        for url in image.get("urls") or []:
+            try:
+                match = local_asset_for_url(str(url), assets)
+            except ValueError:
+                continue
+            if match:
+                return Path(match)
+    return None
 
-    parsed = urlparse(reference.strip())
-    if parsed.scheme.casefold() not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("image reference is not an HTTP(S) URL")
-    if parsed.username or parsed.password:
-        raise ValueError("image URL must not contain credentials")
 
-    request = Request(reference, headers={"User-Agent": "SoMark-Feishu-Adapter/1"})
-    destination_dir.mkdir(parents=True, exist_ok=True)
-    with urlopen(request, timeout=timeout) as response:
-        content_type = str(response.headers.get("Content-Type", ""))
-        content_type = content_type.split(";", 1)[0].strip().casefold()
-        suffix = Path(parsed.path).suffix.casefold()
-        if suffix not in IMAGE_EXTENSIONS:
-            suffix = IMAGE_CONTENT_TYPE_EXTENSIONS.get(content_type, "")
-        if not suffix or (
-            content_type and not content_type.startswith("image/")
-            and Path(parsed.path).suffix.casefold() not in IMAGE_EXTENSIONS
-        ):
-            raise ValueError(f"remote resource is not a supported image: {content_type or 'unknown'}")
-
-        content_length = response.headers.get("Content-Length")
-        if content_length and int(content_length) > max_bytes:
-            raise ValueError("remote image exceeds the download size limit")
-        body = bytearray()
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
-            body.extend(chunk)
-            if len(body) > max_bytes:
-                raise ValueError("remote image exceeds the download size limit")
-
-    digest = sha256(reference.encode("utf-8")).hexdigest()[:20]
-    destination = destination_dir / f"remote_{digest}{suffix}"
-    destination.write_bytes(body)
-    return destination
+def missing_local_images(
+    manifest: dict[str, Any], assets: dict[str, str]
+) -> list[dict[str, Any]]:
+    return [
+        {"sheet_name": table.get("sheet_name"), "cell": image.get("cell"),
+         "reason": "missing_local_asset"}
+        for table in manifest.get("tables", [])
+        for image in table.get("images", [])
+        if image.get("local_path") and not local_match(image, assets)
+    ]
 
 
 def resolve_image_path(
     image: dict[str, Any],
     staging_dir: Path,
     cache: dict[str, Path],
+    assets: dict[str, str],
 ) -> Path | None:
-    local_path = image.get("local_path")
-    if local_path and Path(local_path).is_file():
-        return Path(local_path).resolve()
-    for reference in image.get("urls") or []:
-        reference = str(reference).strip()
+    asset = local_match(image, assets)
+    if asset:
+        try:
+            return stage_local_image(asset, staging_dir, MAX_IMAGE_BYTES)
+        except (OSError, ValueError):
+            return None
+    # An image previously matched locally must never silently trigger a network request.
+    if image.get("local_path"):
+        return None
+    references = [str(url).strip() for url in image.get("urls") or []]
+    for reference in references:
         if reference in cache:
             return cache[reference]
         try:
-            downloaded = download_remote_image(reference, staging_dir)
-        except (OSError, ValueError) as exc:
-            print(
-                f"Skipped table image download for {reference[:160]}: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+            downloaded = download_remote_image(reference, staging_dir, max_bytes=MAX_IMAGE_BYTES)
+        except (OSError, ValueError):
             continue
         cache[reference] = downloaded
         return downloaded
@@ -141,7 +103,7 @@ def find_lark_cli() -> str:
         resolved = shutil.which(candidate)
         if resolved:
             return resolved
-    raise FileNotFoundError("lark-cli is not available on PATH")
+    raise FileNotFoundError("Cannot find lark-cli. Check the installation and PATH.")
 
 
 def run_lark(
@@ -195,10 +157,10 @@ def locator_args(args: argparse.Namespace) -> list[str]:
     if args.preview_checkpoint:
         checkpoint = load_json(args.preview_checkpoint.resolve())
         if checkpoint.get("phase") != "preview_ready":
-            raise ValueError("preview checkpoint is not ready for enhancement")
+            raise ValueError("The preview is not ready. Use the checkpoint from a completed create_sheets_preview.py run.")
         spreadsheet_token = checkpoint.get("spreadsheet_token")
         if not isinstance(spreadsheet_token, str) or not spreadsheet_token.strip():
-            raise ValueError("preview checkpoint does not contain a spreadsheet token")
+            raise ValueError("Missing spreadsheet_token. Replace --preview-checkpoint with --url and the existing workbook URL.")
         return ["--spreadsheet-token", spreadsheet_token]
     return ["--url", args.url]
 
@@ -413,7 +375,9 @@ def apply_embedded_images(
     max_retries: int,
     retry_delay: float,
     inter_image_delay: float,
-) -> int:
+    assets: dict[str, str],
+) -> dict[str, Any]:
+    failures = []
     applied = 0
     cwd = cwd.resolve()
     with tempfile.TemporaryDirectory(prefix=".sheets_images_", dir=cwd) as raw:
@@ -423,41 +387,49 @@ def apply_embedded_images(
             sheet_name = table.get("sheet_name")
             for image in table.get("images", []):
                 cell = image.get("cell")
+                location = {"sheet_name": sheet_name, "cell": cell}
                 if not sheet_name or not cell:
+                    failures.append({**location, "reason": "invalid_cell"})
                     continue
-                image_path = resolve_image_path(image, staging_dir, remote_cache)
+                image_path = resolve_image_path(image, staging_dir, remote_cache, assets)
                 if image_path is None:
+                    failures.append({**location, "reason": "image_unavailable"})
                     continue
+                image_arg = image_path.relative_to(cwd)
                 try:
-                    image_arg = image_path.relative_to(cwd)
-                except ValueError:
-                    staged_path = staging_dir / f"{applied + 1:04d}_{image_path.name}"
-                    shutil.copy2(image_path, staged_path)
-                    image_arg = staged_path.relative_to(cwd)
-                run_lark(
-                    cli,
-                    [
-                        "sheets",
-                        "+cells-set-image",
-                        *locator,
-                        "--sheet-name",
-                        str(sheet_name),
-                        "--range",
-                        str(cell),
-                        "--image",
-                        str(image_arg),
-                        "--format",
-                        "json",
-                        "--as",
-                        "user",
-                    ],
-                    cwd=cwd,
-                    max_retries=max_retries,
-                    retry_delay=retry_delay,
-                )
+                    run_lark(
+                        cli,
+                        [
+                            "sheets",
+                            "+cells-set-image",
+                            *locator,
+                            "--sheet-name",
+                            str(sheet_name),
+                            "--range",
+                            str(cell),
+                            "--image",
+                            str(image_arg),
+                            "--format",
+                            "json",
+                            "--as",
+                            "user",
+                        ],
+                        cwd=cwd,
+                        max_retries=max_retries,
+                        retry_delay=retry_delay,
+                    )
+                except (RuntimeError, OSError):
+                    failures.append({**location, "reason": "upload_failed"})
+                    continue
                 applied += 1
                 time.sleep(inter_image_delay)
-    return applied
+    return {
+        "ok": not failures,
+        "status": "partial" if failures else "applied",
+        "embedded_image_count": applied,
+        "failed_image_count": len(failures),
+        "image_failures": failures,
+    }
 
 
 def main() -> int:
@@ -466,6 +438,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("payload_dir", type=Path)
+    parser.add_argument("--asset-dir", type=Path, help="读取本地图片时，请指定与准备表格时相同的素材目录")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--spreadsheet-token")
     target.add_argument("--url")
@@ -488,7 +461,7 @@ def main() -> int:
     mode.add_argument(
         "--images-only",
         action="store_true",
-        help="Only embed locally matched images into an existing workbook.",
+        help="Only embed images into an existing workbook without changing values or styles.",
     )
     parser.add_argument("--operation-batch-size", type=int, default=50)
     parser.add_argument("--max-retries", type=int, default=4)
@@ -503,13 +476,27 @@ def main() -> int:
     style_by_name = {style["name"]: style for style in styles}
 
     if len(sheets) != len(styles):
-        raise ValueError("sheets_payload.json and styles_payload.json do not align")
+        raise ValueError("Worksheet counts differ. Use sheets_payload.json and styles_payload.json from the same preparation run.")
+
+    # Check before writing styles, merges or values, even on resume.
+    assets = build_asset_index(args.asset_dir)
+    missing = missing_local_images(manifest, assets)
+    if missing or (args.asset_dir is not None and not args.asset_dir.is_dir()):
+        print(json.dumps({
+            "ok": False,
+            "status": "blocked",
+            "error": "未执行远程操作。请用 --asset-dir 指定准备表格时使用的本地图片目录，并确认目录和所需图片均存在。",
+            "embedded_image_count": 0,
+            "failed_image_count": len(missing),
+            "image_failures": missing,
+        }, ensure_ascii=False))
+        return 2
 
     cli = find_lark_cli()
     locator = locator_args(args)
 
     if args.images_only:
-        image_count = apply_embedded_images(
+        image_report = apply_embedded_images(
             cli,
             manifest,
             locator=locator,
@@ -517,18 +504,10 @@ def main() -> int:
             max_retries=args.max_retries,
             retry_delay=args.retry_delay,
             inter_image_delay=args.inter_batch_delay,
+            assets=assets,
         )
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "mode": "images-only",
-                    "embedded_image_count": image_count,
-                },
-                ensure_ascii=False,
-            )
-        )
-        return 0
+        print(json.dumps({"mode": "images-only", **image_report}, ensure_ascii=False))
+        return 0 if image_report["ok"] else 2
 
     with tempfile.TemporaryDirectory(prefix=".sheets_deploy_", dir=payload_dir) as raw:
         temp_dir = Path(raw)
@@ -609,7 +588,7 @@ def main() -> int:
                 retry_delay=args.retry_delay,
                 inter_batch_delay=args.inter_batch_delay,
             )
-        image_count = apply_embedded_images(
+        image_report = apply_embedded_images(
             cli,
             manifest,
             locator=locator,
@@ -617,11 +596,11 @@ def main() -> int:
             max_retries=args.max_retries,
             retry_delay=args.retry_delay,
             inter_image_delay=args.inter_batch_delay,
+            assets=assets,
         )
     print(
         json.dumps(
             {
-                "ok": True,
                 "mode": "enhance-only" if args.enhance_only else "full",
                 "sheet_count": len(sheets),
                 "style_operation_count": len(style_operations),
@@ -629,12 +608,12 @@ def main() -> int:
                 "merge_count": len(merge_operations),
                 "skipped_merge_count": len(skipped_merges),
                 "merge_degradations": skipped_merges,
-                "embedded_image_count": image_count,
+                **image_report,
             },
             ensure_ascii=False,
         )
     )
-    return 0
+    return 0 if image_report["ok"] else 2
 
 
 if __name__ == "__main__":

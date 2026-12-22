@@ -98,7 +98,7 @@ class DwsRunner:
     def resolve_executable(self) -> str:
         executable = self._which("dws")
         if not executable:
-            raise FileNotFoundError("dws was not found on PATH")
+            raise FileNotFoundError("Cannot find dws. Check the DingTalk CLI installation and PATH.")
         return executable
 
     @staticmethod

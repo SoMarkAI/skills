@@ -423,11 +423,14 @@ def normalize_asset_reference(value: str) -> str:
 def build_asset_index(asset_dir: Path | None) -> dict[str, str]:
     if asset_dir is None or not asset_dir.exists():
         return {}
+    asset_dir = asset_dir.resolve()
     extensions = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp", ".heic"}
     index: dict[str, str] = {}
     basenames: dict[str, list[str]] = {}
     for path in asset_dir.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in extensions:
+        if path.is_symlink() or path.suffix.lower() not in extensions:
+            continue
+        if not path.resolve().is_relative_to(asset_dir) or not path.is_file():
             continue
         resolved = str(path.resolve())
         relative_key = normalize_asset_reference(path.relative_to(asset_dir).as_posix())
@@ -640,11 +643,13 @@ def main() -> int:
         "--asset-dir",
         type=Path,
         help=(
-            "可选的已有本地图片目录；省略时，增强阶段会按 SoMark JSON "
-            "表格单元格中的 HTTP(S) 图片 URL 下载"
+            "本地图片目录。写入图片时请指定同一目录。省略时将尝试从 SoMark JSON "
+            "表格单元格的 HTTPS 链接下载图片"
         ),
     )
     args = parser.parse_args()
+    if args.asset_dir is not None and not args.asset_dir.is_dir():
+        parser.error("找不到本地图片目录。请检查 --asset-dir 指定的路径是否存在且指向目录。")
 
     sheets, styles, manifest = build_payload(
         args.source,

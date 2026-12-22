@@ -79,7 +79,7 @@ The scripts need a SoMark login (`python skills/somark-document-parser/somark_au
 - One address and one key, like the CLI's `base_url` and `api_key`: the address is `--base-url`, else `SOMARK_BASE_URL`, else the one saved by `somark_auth.py use oxr|private --url`; the key is `SOMARK_API_KEY` and is never written to a file. The address decides the tier: none or official is `api`, `free-oxr.somark.cn`/`.ai` is `oxr` (no credential), anything else is private. The login goes only to its own address. An address given in `--base-url` gets `SOMARK_API_KEY` unless the key is set up with an address elsewhere. Switching tiers or sites ends the login and freezes the current values of `SOMARK_API_KEY` and `SOMARK_BASE_URL` until they change; `use api`, login and logout remove the saved address.
 - Call `connection.check_upload(file_path)` before uploading a file. It refuses files over the free tier's limits (10 MB, 20 pages, 8 formats) and does nothing on the other tiers.
 
-Tests: `python -m unittest discover tests` (needs `aiohttp` and the dependencies of somark-pdf-text-layer).
+Tests: `python -m unittest discover tests` (needs `aiohttp` and the dependencies of pdf-text-layer-restoration).
 
 ## Conventions
 

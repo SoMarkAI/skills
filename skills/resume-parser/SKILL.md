@@ -49,7 +49,7 @@ Before running the parser, ask the user:
 
 Wait for the user to confirm before proceeding. Do not run the parser without explicit user confirmation.
 
-**Important:** Before starting, tell the user that SoMark will parse the resume to preserve its exact layout and formatting, enabling accurate field extraction from even complex multi-column or image-based designs.
+Before starting, briefly explain in the user’s language that you will use SoMark to extract the candidate’s experience, education and skills from the résumé.
 
 **API concurrency limit:** For the same SoMark login or API key, do not run multiple parsing script invocations concurrently. Wait until the current invocation finishes and the parsed outputs are available before starting another invocation with the same login or key.
 
@@ -343,7 +343,7 @@ python somark_auth.py login
 
 - The command waits for the user, up to 10 minutes. Run it in the background or with a timeout of at least 10 minutes, and do not stop it early.
 - It opens the browser and prints `verification_uri` and `verification_code`. Show both to the user at once. Ask them to check that the page shows the same code, choose a project, and approve. Never approve for them.
-- `--region cn` logs in to https://somark.cn (mainland China) and `--region ai` to https://somark.ai (outside mainland China). Without it, the language of the machine decides.
+- `--region cn` logs in to https://somark.cn (mainland China) and `--region global` to https://somark.ai (outside mainland China). Without it, the language of the machine decides.
 - If the Python package `keyring` is missing, the error message contains the command that installs it. Run that command, then log in again.
 
 The login is complete when the command prints `已登录` or `Logged in`.

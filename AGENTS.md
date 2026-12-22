@@ -77,7 +77,7 @@ The scripts need a SoMark login (`python skills/somark-document-parser/somark_au
 - A request carries one credential: a Bearer token or the `api_key` form field. Send requests through `Connection.post` (aiohttp) or `Connection.request` (urllib) instead of calling the API directly.
 - The token goes only to the API address that the login returned, and redirects are not followed.
 
-Tests: `python -m unittest discover tests` (needs `aiohttp` and the dependencies of somark-pdf-text-layer).
+Tests: `python -m unittest discover tests` (needs `aiohttp` and the dependencies of pdf-text-layer-restoration).
 
 ## Conventions
 

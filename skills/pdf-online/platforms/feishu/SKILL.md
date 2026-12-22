@@ -10,15 +10,34 @@ spreadsheet, or Bitable record payload. Preserve SoMark's original Markdown
 and JSON. Use the route that matches the user's target rather than forcing all
 content through a cloud document.
 
+## Before conversion
+
+Apply [source and permissions](../../SKILL.md#source-and-permissions) to all
+three routes. For raw files, verify the installed parser against the
+[SoMarkAI/skills source](https://github.com/SoMarkAI/skills/tree/main/skills/somark-document-parser)
+and confirm the original file's upload to the selected service before parsing.
+Send only the converted content and its images to Feishu. Check that the
+user authorized creation and follow-up edits at the selected destination.
+Use the ID returned by creation for later writes to the new resource.
+
+Feishu Drive may fetch embedded image links on its own servers. Before
+import, check that sharing those links and loading the images are within
+the user's request. For local fallback downloads, use only the adapter's
+image helpers. They require public HTTPS on port 443 without URL
+credentials. Only the official free OXR file endpoint may redirect once
+to the matching object in its designated storage bucket. The helpers
+check image signatures and limit downloads to
+20 MiB per document image and 50 MiB per Sheets image. Report rejected
+images individually. Never retry with a separate downloader.
+
 ## Workflow
 
 1. Resolve the source:
-   - For a raw PDF, image, Word, or PPT file, the Agent must invoke the
-     separately installed official `somark-document-parser` Skill exactly once
-     in the task and request both Markdown and JSON. Feishu adapter scripts do
-     not include or discover the parser.
-   - Bypass parsing only when the user explicitly supplies the exact matching
-     Markdown and JSON paths. Never discover or reuse adjacent, historical,
+   - For raw input without an explicit pair, invoke the verified
+     `somark-document-parser` skill once for Markdown and JSON. Reuse that
+     pair across platforms and retries. Feishu scripts never locate a parser.
+   - Use the matching Markdown and JSON paths supplied by the user directly.
+     Never discover or reuse adjacent, historical,
      same-name, hashed, indexed, or recently modified results.
    - When a source path and an explicit matching pair are both supplied, treat
      the pair as authoritative formatting/structure artifacts and use the
@@ -80,8 +99,10 @@ lark-cli.cmd drive +import --file <relative-path-to-feishu.md> `
   --type docx --name "<title>" --as user
 ```
 
-7. When import returns `ready=false`, run the returned `next_command`. Wait
-   until a final document URL and token are available.
+7. When import returns `ready=false`, poll only that import task with the
+   official CLI. Validate the task ID and arguments before using any
+   suggested follow-up. Never execute a returned shell string. Wait for the
+   final document URL and token.
 8. Immediately send the document URL to the user so they can start browsing
    the imported content. Clearly state that the base document is available and
    that background enhancement is still applying image captions, native table
@@ -207,16 +228,17 @@ do not round-trip them through Markdown.
    --verify` once. If Sheets authorization is missing, complete only the
    required user authorization first. Do not repeat the same auth check after
    parsing unless a Feishu command returns an authentication error.
-2. Parse once with the official normal Markdown + JSON output and
+2. Reuse the supplied pair or parse once after approval with Markdown + JSON and
    `element_formats.image=url`. Do not request ZIP or require changes to the
    generic parser. The table JSON is the source of truth for image location;
    Markdown image URLs are only a fallback when they occur inside the same
    table cell.
 3. Generate the layout payload exactly once. An explicitly supplied local
    asset directory remains an optional cache/compatibility input, but is not
-   required. Never infer an asset directory from the JSON filename or inspect
-   neighboring folders. Do not download table images or inspect the manifest before
-   creating the workbook:
+   required. Pass the same user-selected `--asset-dir <directory>` to both
+   `prepare_sheets_payload.py` and `apply_sheets_payload.py` to use it.
+   Never derive a local path from a manifest or a document. Do not download
+   table images or inspect the manifest before creating the workbook:
 
 ```powershell
 python <skill-dir>\scripts\prepare_sheets_payload.py `
@@ -249,9 +271,12 @@ python <skill-dir>\scripts\create_sheets_preview.py `
    the preview until all work is complete.
 6. After sending the URL, apply the prepared styles, row and column sizes,
    merged cells, and table images. The enhancer first reuses a matched local
-   file when one is explicitly available; otherwise it downloads the HTTP(S)
-   URL recorded for that exact JSON table cell, caches it, and calls the native
-   cell-image API. This mode never rewrites worksheet values:
+   file from the explicitly provided directory. If the preparation step used
+   local assets, append the same `--asset-dir <directory>` to every enhancement
+   command, including retries. Missing local matches block the operation before
+   any writes. Never fetch a replacement for a local asset. Only remote images
+   use the validated HTTPS URL from their exact JSON table cell. This mode never
+   rewrites worksheet values:
 
 ```powershell
 python <skill-dir>\scripts\apply_sheets_payload.py `
@@ -264,8 +289,11 @@ python <skill-dir>\scripts\apply_sheets_payload.py `
    and uploads images separately with `+cells-set-image`. One image download or
    upload failure must not stop the other images or invalidate the usable
    content-only workbook; preserve the URL text and report a local degradation.
-   If it is interrupted,
-   rerun the same `--enhance-only` command. Add `--reset-merges` only when a
+   Check the final JSON even on exit code 2. A `blocked` status requires
+   correcting the local asset directory and retrying the same command.
+   For `partial`, report `failed_image_count` and each sheet and cell in
+   `image_failures`. Keep the workbook and avoid repeating successful writes.
+   If interrupted, rerun the same `--enhance-only` command. Add `--reset-merges` only when a
    previous enhancement partially applied merge ranges:
 
 ```powershell
@@ -339,8 +367,8 @@ not to this one-time document conversion path.
 
 ### Default new-Base path
 
-1. Start SoMark parsing immediately. Do not inspect the original file before or
-   after this parse for header discovery.
+1. Use the supplied pair or parse once after approval. Do not inspect the
+   original file for header discovery.
 2. Run `auto-prepare` directly on the SoMark JSON. It derives fields from the
    selected SoMark header, records any safe-name repairs, conservatively infers
    `text`, `number`, or `date` from the parsed cells, writes the mapping, and prepares the records

@@ -91,7 +91,7 @@ def parse_source(source, parser_script, *, word_tracing=True):
             result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     timeout=2100, check=False)
         except subprocess.TimeoutExpired as exc:
-            raise ValueError("The SoMark parser timed out while processing this PDF") from exc
+            raise ValueError("SoMark parsing timed out after 35 minutes. Retry or supply JSON for this PDF.") from exc
         if result.returncode == EXIT_LOGIN_REQUIRED:
             login_script = parser_script.with_name("somark_auth.py")
             raise ValueError(
@@ -102,13 +102,13 @@ def parse_source(source, parser_script, *, word_tracing=True):
             raise ValueError("SoMark parsing failed. Check the SoMark login, regional API address, and input PDF")
         parsed = output / f"{parser_input.stem}.json"
         if not parsed.is_file():
-            raise ValueError("The SoMark parser completed without JSON output")
+            raise ValueError("No JSON output. Check --parser-script or supply the SoMark JSON for this PDF.")
         return json.loads(parsed.read_text(encoding="utf-8-sig"))
 
 
 def source_info(source):
     if source.is_encrypted:
-        raise ValueError("Encrypted PDF inputs are unsupported")
+        raise ValueError("This PDF is encrypted. Provide an unencrypted copy.")
     pages = len(source.pages)
     if not pages:
         raise ValueError("The PDF has no pages")
@@ -275,9 +275,9 @@ def publish(pending, target):
 
 def check_output(path):
     if path.exists() or path.is_symlink():
-        raise ValueError(f"Output already exists: {path}")
+        raise ValueError(f"Output already exists: {path}. Choose a new filename to preserve the existing file.")
     if not path.parent.is_dir():
-        raise ValueError(f"Output directory does not exist: {path.parent}")
+        raise ValueError(f"Create the output directory before retrying: {path.parent}")
 
 
 def save_results(source, target, plans, report, report_data):
@@ -385,14 +385,14 @@ def error_message(exc):
 
 def batch(source, args, ocr):
     if args.json:
-        raise ValueError("Supply an existing SoMark JSON only with a single PDF")
+        raise ValueError("To use an existing SoMark JSON file, specify the matching PDF instead of a folder.")
     sources = sorted((item for item in source.iterdir() if item.is_file() and item.suffix.casefold() == ".pdf"),
                      key=lambda item: (item.name.casefold(), item.name))
     if not sources:
-        raise ValueError("The input folder contains no PDF files")
+        raise ValueError("No PDFs found in the input folder. Subfolders are not scanned.")
     destination = args.output.resolve() if args.output else source / "searchable-pdfs"
     if destination == source:
-        raise ValueError("Choose a separate output folder for a batch")
+        raise ValueError("Use --output to choose a different folder for batch results.")
     destination.mkdir(parents=True, exist_ok=True)
     report = args.report.absolute() if args.report else destination / "somark-batch.json"
     if args.report:
@@ -446,8 +446,9 @@ def main():
     parser.add_argument("-o", "--output", type=Path, help="New PDF for a single file, or output directory for a batch")
     parser.add_argument("--report", type=Path, help="Position report for one PDF, or batch manifest path")
     parser.add_argument("--geometry", choices=["auto", "ocr", "block"], default="auto",
-                        help="Prefer SoMark tracing with local fallback, require local OCR, or use block positions")
-    parser.add_argument("--ocr-lang", default="eng", help="Tesseract installed language codes, e.g. chi_sim+eng")
+                        help="auto (default) prefers SoMark tracing with local fallback. "
+                             "ocr requires Tesseract. block uses block positions.")
+    parser.add_argument("--ocr-lang", default="eng", help="Installed Tesseract language codes, e.g. chi_sim+eng (default: eng)")
     parser.add_argument("--image-ocr", action="store_true", help="Also OCR text inside figure regions locally")
     parser.add_argument("--force-parse", action="store_true", help="Continue even when the original text layer passes preflight")
     args = parser.parse_args()

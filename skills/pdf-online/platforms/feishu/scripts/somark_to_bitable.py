@@ -710,7 +710,7 @@ class LarkCliClient:
         self.identity = identity
         self.executable = executable or _find_lark_cli_executable()
         if not self.executable:
-            raise RuntimeError("lark-cli executable not found")
+            raise RuntimeError("Cannot find lark-cli. Check the installation and PATH.")
         self.runner = runner or subprocess.run
 
     def call(self, args: list[str]) -> dict[str, Any]:

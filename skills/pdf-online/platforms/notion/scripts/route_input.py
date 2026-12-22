@@ -35,28 +35,28 @@ def route_input(
     target = "database" if database_requested else "page"
     if existing_database_supplied:
         if not database_requested:
-            raise ValueError("an existing database target requires explicit database intent")
+            raise ValueError("An existing database was specified without --database. Only new Notion databases are supported.")
         raise NotImplementedError(
-            "writing into an existing Notion database is not implemented; create a new database instead"
+            "Only new Notion databases are supported. To create one, use --database without --existing-database-supplied."
         )
     json_paths = [path for path in inputs if path.suffix.lower() == ".json"]
     markdown_paths = [path for path in inputs if path.suffix.lower() in {".md", ".markdown"}]
     raw_paths = [path for path in inputs if path.suffix.lower() in RAW_EXTENSIONS]
 
     if len(json_paths) > 1 or len(markdown_paths) > 1 or len(raw_paths) > 1:
-        raise ValueError("the minimum skill accepts one document/result set per task")
+        raise ValueError("Each task accepts one source document or one Markdown and JSON pair from the same SoMark parse.")
     if raw_paths and (json_paths or markdown_paths):
         raise ValueError(
-            "do not mix a raw document with explicit results; provide the raw file for a fresh parse or the exact Markdown-and-JSON pair"
+            "Provide the source document alone or the Markdown and JSON files from the same SoMark parse."
         )
     if json_paths or use_existing_results:
         if not json_paths:
             raise ValueError(
-                "existing-results mode requires the exact SoMark Markdown-and-JSON pair"
+                "To reuse SoMark results, provide both the Markdown and JSON files from the same parse."
             )
         if not markdown_paths:
             raise ValueError(
-                "existing-results mode requires the exact SoMark Markdown-and-JSON pair"
+                "To reuse SoMark results, provide both the Markdown and JSON files from the same parse."
             )
         return Route(
             target, "existing_results", False, 0, str(json_paths[0]),
@@ -64,13 +64,13 @@ def route_input(
         )
     if raw_paths:
         if somark_calls_already_made >= 1:
-            raise ValueError("SoMark was already called once in this task; reuse that result")
+            raise ValueError("SoMark was already called for this task. Reuse the Markdown and JSON files from that call.")
         return Route(target, "raw_file", True, 1, None, None, None)
     if markdown_paths:
         raise ValueError(
-            "Markdown-only input is unsupported; provide the exact SoMark Markdown-and-JSON pair"
+            "Markdown alone is insufficient. Include the JSON file from the same SoMark parse."
         )
-    raise ValueError("provide one raw document or an exact SoMark Markdown-and-JSON pair")
+    raise ValueError("Provide one supported source document or the Markdown and JSON files from the same SoMark parse.")
 
 
 def main() -> None:

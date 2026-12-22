@@ -596,14 +596,16 @@ def is_remote_image_reference(value: str) -> bool:
 def build_asset_index(asset_dir: str | None) -> dict[str, str]:
     if not asset_dir:
         return {}
-    directory = Path(asset_dir)
+    directory = Path(asset_dir).resolve()
     if not directory.is_dir():
         return {}
     extensions = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".heic"}
     index: dict[str, str] = {}
     basenames: dict[str, list[str]] = {}
     for path in directory.rglob("*"):
-        if not path.is_file() or path.suffix.casefold() not in extensions:
+        if path.is_symlink() or path.suffix.casefold() not in extensions:
+            continue
+        if not path.resolve().is_relative_to(directory) or not path.is_file():
             continue
         resolved = str(path.resolve())
         index[_asset_key(path.relative_to(directory).as_posix())] = resolved

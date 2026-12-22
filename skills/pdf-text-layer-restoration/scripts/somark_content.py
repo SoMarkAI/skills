@@ -45,7 +45,7 @@ def read_pages(payload, source, num_pages, source_hash):
         raise ValueError("SoMark JSON must contain a pages array")
     expected_hash = expected_hash or payload.get("source_sha256")
     if expected_hash and expected_hash != source_hash:
-        raise ValueError(f"SoMark source checksum does not match {source.name}")
+        raise ValueError(f"Source checksum mismatch for {source.name}. Use SoMark JSON generated from this exact PDF.")
     pages = {}
     for page in payload["pages"]:
         number = page.get("page_num") if isinstance(page, dict) else None
@@ -55,10 +55,13 @@ def read_pages(payload, source, num_pages, source_hash):
         if not isinstance(blocks, list) or not all(isinstance(block, dict) for block in blocks):
             raise ValueError(f"Page {number + 1} has an invalid blocks array")
         if page.get("merge_content_from_pre_page") or any(b.get("merge_content_from_pre_page") for b in blocks):
-            raise ValueError("Parse again with text and table cross-page merging disabled")
+            raise ValueError(
+                "Cross-page merging detected. Parse again with enable_text_cross_page and "
+                "enable_table_cross_page set to false."
+            )
         pages[number] = page
     if set(pages) != set(range(num_pages)):
-        raise ValueError("SoMark page numbers do not match the input PDF")
+        raise ValueError("Page numbers do not match the PDF. Use JSON for all pages starting at page_num 0.")
     return pages
 
 
