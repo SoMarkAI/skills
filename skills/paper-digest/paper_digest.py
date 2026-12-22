@@ -1,8 +1,10 @@
 import argparse
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import aiohttp
@@ -126,10 +128,21 @@ def parse_args() -> argparse.Namespace:
         "--base-url",
         type=str,
         default="",
-        help="SoMark API base URL（覆盖 SOMARK_BASE_URL 环境变量），"
+        help="SoMark 官方 API 地址或已配置的私有化地址，"
         "例如 https://somark.cn/api/v1（中国大陆）或 https://somark.ai/api/v1（海外）",
     )
     return parser.parse_args()
+
+
+def task_data(body: dict) -> dict:
+    # Do not echo remote messages, document text, or credentials to the terminal.
+    code = body.get("code", 0)
+    if type(code) is not int or code != 0:
+        detail = f"（错误码 {code}）" if type(code) is int and 0 < code < 1000000 else ""
+        raise RuntimeError(f"SoMark 请求失败{detail}")
+    if not isinstance(body.get("data"), dict):
+        raise RuntimeError("SoMark 任务响应格式错误")
+    return body["data"]
 
 
 async def submit_task(
@@ -152,9 +165,9 @@ async def submit_task(
         return data
 
     body = await somark.post(session, "/parse/async", build_form)
-    task_id = (body.get("data") or {}).get("task_id")
-    if not task_id:
-        raise RuntimeError(f"响应中缺少 task_id: {body}")
+    task_id = task_data(body).get("task_id")
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", task_id):
+        raise RuntimeError("SoMark 返回的 task_id 缺失或无效")
     return task_id
 
 
@@ -169,23 +182,75 @@ async def poll_task(session: aiohttp.ClientSession, somark: somark_auth.Connecti
         except somark_auth.TemporaryError:
             continue
 
-        data = body.get("data") or {}
+        data = task_data(body)
+        if data.get("task_id", task_id) != task_id:
+            raise RuntimeError("SoMark 返回的任务编号与提交的任务不符")
         status = data.get("status")
+        if status in ("QUEUING", "PROCESSING", "PARSING"):
+            continue
         if status == "FAILED":
-            raise RuntimeError(f"SoMark 任务失败: {data}")
-        if status == "SUCCESS":
-            result = data.get("result") or {}
-            return result.get("outputs") or result
+            raise RuntimeError(f"SoMark 任务失败: task_id={task_id}")
+        result = data.get("result")
+        if status != "SUCCESS" or not isinstance(result, dict):
+            raise RuntimeError("SoMark 任务状态或返回结果无效")
+        # Some private deployments return the requested fields directly in result.
+        return result.get("outputs", result)
 
     raise RuntimeError(f"任务轮询超时: task_id={task_id}")
 
 
-def validate_requested_outputs(outputs: dict[str, Any], output_formats: list[str]) -> None:
+def encode_output(name: str, value: Any) -> bytes:
+    try:
+        if name == "markdown":
+            if not isinstance(value, str) or "\x00" in value or "\x1b" in value:
+                raise RuntimeError("SoMark 返回的 Markdown 缺失或包含无效内容")
+            return value.encode("utf-8")
+        if name != "json" or not isinstance(value, (dict, list)):
+            raise RuntimeError("SoMark 返回的 JSON 缺失或格式无效")
+        # Compact encoding prevents indentation from amplifying deeply nested data.
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (ValueError, RecursionError):
+        raise RuntimeError("SoMark 返回的内容无法保存为有效的 UTF-8 文本") from None
+
+
+def save_outputs(
+    outputs: dict, output_formats: list[str], file_path: Path, output_dir: Path,
+    base_url: str, elapsed: float,
+) -> None:
+    """Stage only requested, validated outputs. Replace files without following destination links."""
     if not isinstance(outputs, dict):
         raise RuntimeError("SoMark 返回结果中的 outputs 不是对象")
-    missing = [name for name in output_formats if outputs.get(name) is None]
-    if missing:
-        raise RuntimeError(f"SoMark 返回结果缺少请求的输出格式: {', '.join(missing)}")
+    summary: dict[str, Any] = {
+        "file": str(file_path), "output_dir": str(output_dir), "base_url": base_url,
+        "markdown": None, "json": None, "elapsed_seconds": elapsed,
+    }
+    # A paper named parse_summary.pdf must not overwrite its own JSON with metadata.
+    stem = file_path.stem if file_path.stem.casefold() != "parse_summary" else "parse_summary.paper"
+    remaining = somark_auth.MAX_RESPONSE_BYTES
+    with TemporaryDirectory(dir=output_dir) as temporary:
+        staging = Path(temporary)
+        for name, suffix in (("markdown", ".md"), ("json", ".json")):
+            if name not in output_formats:
+                continue
+            payload = encode_output(name, outputs.get(name))
+            remaining -= len(payload)
+            if remaining < 0:
+                raise RuntimeError("SoMark 返回的解析结果超过大小限制")
+            target = output_dir / (stem + suffix)
+            (staging / target.name).write_bytes(payload)
+            summary[name] = str(target)
+
+        # Do not publish a partial result if validation of a later field fails.
+        manifest = staging / "parse_summary.json"
+        manifest.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        for staged in staging.iterdir():
+            staged.chmod(0o600)
+        for name in ("markdown", "json"):
+            if summary[name]:
+                target = Path(summary[name])
+                (staging / target.name).replace(target)
+                print(f"  {name} 已保存: {target}")
+        manifest.replace(output_dir / manifest.name)
 
 
 async def main() -> None:
@@ -193,7 +258,7 @@ async def main() -> None:
     somark = somark_auth.connect_or_exit(args.base_url)
 
     file_path = Path(args.file).resolve()
-    if not file_path.exists():
+    if not file_path.is_file():
         print(f"错误：文件不存在: {file_path}")
         raise SystemExit(1)
     if file_path.suffix.lower() not in SUPPORTED_FORMATS:
@@ -266,39 +331,9 @@ async def main() -> None:
         )
         print(f"  等待结果 (task_id={task_id})...")
         outputs = await poll_task(session, somark, task_id)
-        validate_requested_outputs(outputs, output_formats)
 
     elapsed = round(time.time() - start, 2)
-
-    md_content = outputs.get("markdown", "")
-    json_content = outputs.get("json", {})
-
-    md_path = output_dir / f"{file_path.stem}.md"
-    json_path = output_dir / f"{file_path.stem}.json"
-
-
-    if md_content:
-        md_path.write_text(md_content, encoding="utf-8")
-        print(f"  Markdown 已保存: {md_path}")
-
-    if json_content:
-        json_path.write_text(json.dumps(json_content, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"  JSON 已保存: {json_path}")
-
- 
-
-    summary = {
-        "file": str(file_path),
-        "output_dir": str(output_dir),
-        "base_url": somark.base_url,
-        "markdown": str(md_path) if md_content else None,
-        "json": str(json_path) if json_content else None,
-      
-        "elapsed_seconds": elapsed,
-    }
-    (output_dir / "parse_summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    save_outputs(outputs, output_formats, file_path, output_dir, somark.base_url, elapsed)
 
     print(f"\n完成：耗时 {elapsed} 秒")
     print(f"输出目录：{output_dir}")
