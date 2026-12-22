@@ -99,9 +99,15 @@ API = "/api/v1"
 
 
 class AuthTest(unittest.TestCase):
+    def check_user_agent(self):
+        """Cloudflare in front of somark.ai refuses urllib's default name, so no request may use it."""
+        for request in self.server.requests:
+            self.assertNotIn("Python-urllib", request["headers"].get("User-Agent") or "", request["path"])
+
     def setUp(self):
         self.server = Server()
         self.addCleanup(self.server.close)
+        self.addCleanup(self.check_user_agent)
         self.keyring = FakeKeyring()
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)

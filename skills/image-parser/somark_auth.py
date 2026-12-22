@@ -57,6 +57,8 @@ from urllib.parse import SplitResult, urlencode, urlsplit
 SERVICE = "somark-skills"
 CLIENT_ID = os.environ.get("SOMARK_CLIENT_ID", "").strip() or "somark-skills"
 DISPLAY_NAME = "SoMark Skills"
+# Cloudflare in front of somark.ai refuses the default name of urllib (Python-urllib) with 403, error code 1010.
+USER_AGENT = "somark-skills"
 
 SITE_ORIGINS = {"cn": "https://somark.cn", "ai": "https://somark.ai"}
 DEFAULT_BASE_URL = "https://somark.cn/api/v1"
@@ -225,7 +227,7 @@ def _post_json(url: str, body: dict[str, str]) -> tuple[int, Any, int]:
     request = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": USER_AGENT},
         method="POST",
     )
     try:
@@ -948,6 +950,7 @@ class Connection:
                 headers={
                     "Content-Type": content_type,
                     "Accept": "application/json",
+                    "User-Agent": USER_AGENT,
                     **headers,
                     **self._authorization(token),
                 },

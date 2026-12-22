@@ -47,6 +47,8 @@ DEFAULT_FEATURE_CONFIGS = {
     "enable_table_image": True,
     "enable_image_understanding": True,
     "keep_header_footer": False,
+    "enable_word_tracing": False,
+    "enable_page_rotate": False,
 }
 
 
@@ -237,6 +239,17 @@ async def main() -> None:
                 f"错误：功能配置 {key} 的值必须是布尔值，当前值: {value}, 类型: {type(value)}"
             )
             raise SystemExit(1)
+
+    # 字符级回溯：只在开启时发送；chars 只在 JSON 里，开启时一并请求 json
+    if not feature_config.get("enable_word_tracing"):
+        feature_config = {k: v for k, v in feature_config.items() if k != "enable_word_tracing"}
+    elif "json" not in output_formats:
+        output_formats = [*output_formats, "json"]
+    # 页面方向矫正：默认关。后端可能默认开，所以关闭也要明说；私有部署可能不认识这个键，只在开启时发送
+    page_rotate = feature_config.get("enable_page_rotate", False)
+    feature_config = {k: v for k, v in feature_config.items() if k != "enable_page_rotate"}
+    if page_rotate or somark.tier != "private":
+        feature_config["enable_page_rotate"] = page_rotate
 
     print(f"\n开始解析论文: {file_path.name}")
     start = time.time()
