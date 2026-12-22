@@ -112,26 +112,82 @@ def width(codepoint):
     return 560
 
 
+@dataclass(frozen=True, order=True)
+class FontGlyph:
+    codepoint: int
+    advance: int
+    right: int
+    bottom: int = -180
+    top: int = 820
+
+
+def standard_glyph(codepoint):
+    advance = width(codepoint)
+    return FontGlyph(codepoint, advance, max(1, advance))
+
+
+def positioned_glyphs(placement):
+    """Fit glyph outlines to measured boxes and advances to consecutive origins."""
+    segments = placement.segments
+    if not segments or "".join(text for text, _ in segments) != placement.text:
+        return ()
+    if max(box[1] for _, box in segments) >= min(box[3] for _, box in segments):
+        return ()
+
+    origin, top, _, bottom = placement.bbox
+    size = max(0.5, bottom - top)
+    baseline = top + size * 0.82
+    scale = 1000 / size
+    measurements = []
+    for text, (x0, y0, x1, y1) in segments:
+        advances = [width(ord(char)) for char in text]
+        if not advances or min(advances) <= 0 or x1 <= x0:
+            return ()
+        step = (x1 - x0) / sum(advances)
+        low = round((baseline - y1) * scale)
+        high = round((baseline - y0) * scale)
+        if high <= low:
+            return ()
+        position = x0
+        for char, advance in zip(text, advances):
+            left = round((position - origin) * scale)
+            position += advance * step
+            right = round((position - origin) * scale)
+            measurements.append((ord(char), left, right, low, high))
+
+    if measurements[0][1] != 0:
+        return ()
+    glyphs = []
+    for i, (codepoint, left, right, low, high) in enumerate(measurements):
+        next_left = measurements[i + 1][1] if i + 1 < len(measurements) else right
+        advance = next_left - left
+        ink_width = right - left
+        # TrueType outlines and advance widths have finite integer ranges.
+        if not 0 < advance <= 32767 or not 0 < ink_width <= 32767:
+            return ()
+        glyphs.append(FontGlyph(codepoint, advance, ink_width, low, high))
+    return tuple(glyphs)
+
+
 def make_font(writer, unique):
     """Use an embedded, generated metrics font and explicit Unicode maps."""
-    if len(unique) > 64000:
-        raise ValueError("Too many distinct characters for one PDF text layer")
     glyph_order = [".notdef"] + [f"g{index}" for index in range(1, len(unique) + 1)]
-    name_map = dict(zip(unique, glyph_order[1:]))
-    glyph_ids = {code: index for index, code in enumerate(unique, 1)}
+    name_map = {glyph.codepoint: label for glyph, label in zip(unique, glyph_order[1:])}
+    glyph_ids = {glyph: index for index, glyph in enumerate(unique, 1)}
     builder = FontBuilder(1000, isTTF=True)
     builder.setupGlyphOrder(glyph_order)
     builder.setupCharacterMap(name_map)
-    advances = [width(code) for code in unique]
+    missing = FontGlyph(0, 500, 500)
+    advances = [glyph.advance for glyph in unique]
     glyphs = {}
-    for label, advance in zip(glyph_order, [500, *advances]):
-        # Nondegenerate metrics let viewers derive character bounds even on rotated pages.
-        right = max(1, advance)
+    for label, glyph in zip(glyph_order, (missing, *unique)):
+        # Glyph ink excludes the gap to the next origin. Keeping both in one text
+        # show lets readers find a complete amount and highlight any substring.
         pen = TTGlyphPen(None)
-        pen.moveTo((0, -180))
-        pen.lineTo((0, 820))
-        pen.lineTo((right, 820))
-        pen.lineTo((right, -180))
+        pen.moveTo((0, glyph.bottom))
+        pen.lineTo((0, glyph.top))
+        pen.lineTo((glyph.right, glyph.top))
+        pen.lineTo((glyph.right, glyph.bottom))
         pen.closePath()
         glyphs[label] = pen.glyph()
     builder.setupGlyf(glyphs)
@@ -147,7 +203,11 @@ def make_font(writer, unique):
     font_file = writer._add_object(stream(font_data, Length1=NumberObject(len(font_data))))
     descriptor = writer._add_object(dictionary(
         Type=name("FontDescriptor"), FontName=name("SoMarkInvisibleText"), Flags=NumberObject(4),
-        FontBBox=array([0, -180, 1000, 820]), ItalicAngle=NumberObject(0), Ascent=NumberObject(820),
+        FontBBox=array([
+            0, min(-180, *(glyph.bottom for glyph in unique)),
+            max(1000, *(glyph.right for glyph in unique)),
+            max(820, *(glyph.top for glyph in unique)),
+        ]), ItalicAngle=NumberObject(0), Ascent=NumberObject(820),
         Descent=NumberObject(-180), CapHeight=NumberObject(820), StemV=NumberObject(80), FontFile2=font_file,
     ))
     cid_info = dictionary(Registry=TextStringObject("Adobe"), Ordering=TextStringObject("Identity"),
@@ -167,7 +227,7 @@ def make_font(writer, unique):
     for i in range(0, len(entries), 100):
         chunk = entries[i:i + 100]
         cmap.append(f"{len(chunk)} beginbfchar")
-        cmap.extend(f"<{gid:04x}> <{chr(code).encode('utf-16-be').hex()}>" for code, gid in chunk)
+        cmap.extend(f"<{gid:04x}> <{chr(glyph.codepoint).encode('utf-16-be').hex()}>" for glyph, gid in chunk)
         cmap.append("endbfchar")
     cmap.extend(["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"])
     to_unicode = writer._add_object(stream("\n".join(cmap).encode("ascii")))
@@ -178,14 +238,16 @@ def make_font(writer, unique):
     return glyph_ids, font
 
 
-def command(p: Placement, page_height, glyph_ids, resource, space_after):
+def command(p: Placement, page_height, glyph_ids, resource, space_after, positioned=()):
     x0, y0, x1, y1 = p.bbox
     size = max(0.5, y1 - y0)
     baseline = page_height - (y0 + size * 0.82)
-    advance = max(270, sum(width(ord(char)) for char in p.text)) / 1000
-    scale = (x1 - x0) / (size * advance) * 100
-    value = p.text + (" " if space_after else "")
-    hex_text = "".join(f"{glyph_ids[ord(char)]:04x}" for char in value)
+    glyphs = positioned or tuple(standard_glyph(ord(char)) for char in p.text)
+    advance = max(270, sum(glyph.advance for glyph in glyphs)) / 1000
+    scale = 100 if positioned else (x1 - x0) / (size * advance) * 100
+    if space_after:
+        glyphs = (*glyphs, standard_glyph(32))
+    hex_text = "".join(f"{glyph_ids[glyph]:04x}" for glyph in glyphs)
     return f"BT /{resource} {size:.5f} Tf 3 Tr {scale:.5f} Tz 1 0 0 1 {x0:.5f} {baseline:.5f} Tm <{hex_text}> Tj ET"
 
 
@@ -194,12 +256,28 @@ def write_overlay(source, output, plans, *, blocks=None):
     points = sorted({ord(char) for _, placements in plans.values() for item in placements for char in item.text})
     if not points:
         return False
-    glyph_ids, font = make_font(writer, sorted({32, *points}))
+    fallback_glyphs = {standard_glyph(codepoint) for codepoint in {32, *points}}
+    page_glyphs = {
+        index: [positioned_glyphs(placement) for placement in placements]
+        for index, (_, placements) in plans.items()
+    }
+    all_glyphs = fallback_glyphs.union(glyph for page in page_glyphs.values() for item in page for glyph in item)
+    shared_font = make_font(writer, sorted(all_glyphs)) if len(all_glyphs) <= 64000 else None
     tagger = None
     if blocks and any(block.get("table") and block.get("ranges") for items in blocks.values() for block in items):
         from pdf_tags import StructureWriter
         tagger = StructureWriter(writer)
     for index, (geometry, placements) in plans.items():
+        positioned = page_glyphs[index]
+        if shared_font is None:
+            glyphs = {standard_glyph(ord(char)) for item in placements for char in item.text}
+            glyphs.add(standard_glyph(32))
+            glyphs.update(glyph for item in positioned for glyph in item)
+            if len(glyphs) > 64000:
+                raise ValueError("Too many distinct glyph shapes for one page of the PDF text layer")
+            glyph_ids, font = make_font(writer, sorted(glyphs))
+        else:
+            glyph_ids, font = shared_font
         page = writer.pages[index]
         resources = DictionaryObject(page.get("/Resources", DictionaryObject()).get_object())
         fonts = DictionaryObject(resources.get("/Font", DictionaryObject()).get_object())
@@ -229,7 +307,7 @@ def write_overlay(source, output, plans, *, blocks=None):
             space_after = bool(next_item and next_item.offset == p.offset + len(p.text) + 1
                                and next_item.bbox[0] >= p.bbox[2]
                                and min(p.bbox[3], next_item.bbox[3]) > max(p.bbox[1], next_item.bbox[1]))
-            commands.append(command(p, geometry.size[1], glyph_ids, resource, space_after))
+            commands.append(command(p, geometry.size[1], glyph_ids, resource, space_after, positioned[position]))
             if position in ends:
                 commands.append("EMC")
         for run in head[len(placements)]:

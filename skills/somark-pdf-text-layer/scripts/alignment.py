@@ -39,6 +39,7 @@ class Placement:
     bbox: Box
     precision: str
     offset: int
+    segments: tuple[tuple[str, Box], ...] = ()
 
 
 def union(boxes):
@@ -73,7 +74,7 @@ class LocalOCR:
         if self.note and mode == "ocr":
             raise ValueError(self.note)
 
-    def scan(self, image, size, box, *, sparse=False):
+    def scan(self, image, size, box, *, sparse=False, single_line=False):
         sx, sy = image.width / size[0], image.height / size[1]
         bounds = (max(0, math.floor(box[0] * sx)), max(0, math.floor(box[1] * sy)),
                   min(image.width, math.ceil(box[2] * sx)), min(image.height, math.ceil(box[3] * sy)))
@@ -82,8 +83,9 @@ class LocalOCR:
         png = BytesIO()
         image.crop(bounds).save(png, format="PNG")
         dpi = str(round(min(sx, sy) * 72))
+        page_mode = "7" if single_line else "11" if sparse else "6"
         args = [self.binary, "stdin", "stdout", "-l", self.language, "--dpi", dpi,
-                "--psm", "11" if sparse else "6", "-c", "hocr_char_boxes=1",
+                "--psm", page_mode, "-c", "hocr_char_boxes=1",
                 "-c", "tessedit_create_hocr=1"]
         result = subprocess.run(args, input=png.getvalue(), check=True, capture_output=True,
                                 timeout=35, env={**os.environ, "OMP_THREAD_LIMIT": "1"})

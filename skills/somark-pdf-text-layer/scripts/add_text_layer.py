@@ -38,12 +38,23 @@ from alignment import LocalOCR, Placement, align, rough_lines
 from pdf_overlay import coordinate_size, from_page, image_for, write_overlay
 from somark_content import FIGURE_TYPES, FORMULA_TYPES, TEXT_TYPES, clean, content_regions, read_pages, sha256, table_layout
 from text_preflight import covers_block, inspect_page, read_text_layer, region_word_matches
+from trace_layout import AMOUNT, locate_tokens, merge_positions, refine_amount
+from word_tracing import trace_spans
 
 # The parser's exit code when there is no SoMark login (EXIT_LOGIN_REQUIRED in its somark_auth.py).
 EXIT_LOGIN_REQUIRED = 3
 
 
-def parse_source(source, parser_script):
+def supports_word_tracing(parser_script):
+    try:
+        metadata = json.loads(parser_script.with_name("_meta.json").read_text(encoding="utf-8"))
+        version = tuple(int(part) for part in metadata["version"].split("."))
+        return metadata["slug"] == "somark-document-parser" and len(version) == 3 and version >= (1, 2, 0)
+    except (KeyError, TypeError, ValueError, AttributeError, OSError):
+        return False
+
+
+def parse_source(source, parser_script, *, word_tracing=True):
     if parser_script is None:
         skills_dir = Path(__file__).resolve().parents[2]
         parser_script = skills_dir / "somark-document-parser" / "somark_parser.py"
@@ -52,6 +63,7 @@ def parse_source(source, parser_script):
             "Install the official somark-document-parser Skill alongside this Skill, "
             "or pass its somark_parser.py path with --parser-script"
         )
+    parser_script = parser_script.resolve()
 
     elements = {"image": "none", "formula": "latex", "table": "html"}
     features = {
@@ -59,6 +71,8 @@ def parse_source(source, parser_script):
         "enable_inline_image": False, "enable_table_image": False,
         "enable_image_understanding": False, "keep_header_footer": True,
     }
+    if word_tracing and supports_word_tracing(parser_script):
+        features["enable_word_tracing"] = True
     with tempfile.TemporaryDirectory(prefix="somark-pdf-parser-") as directory:
         output = Path(directory) / "output"
         parser_input = source
@@ -67,7 +81,7 @@ def parse_source(source, parser_script):
             parser_input = Path(directory) / "source.pdf"
             shutil.copyfile(source, parser_input)
         command = [
-            sys.executable, str(parser_script.resolve()),
+            sys.executable, str(parser_script),
             "-f", str(parser_input), "-o", str(output),
             "--output-formats", '["json"]',
             "--element-formats", json.dumps(elements),
@@ -79,7 +93,7 @@ def parse_source(source, parser_script):
         except subprocess.TimeoutExpired as exc:
             raise ValueError("The SoMark parser timed out while processing this PDF") from exc
         if result.returncode == EXIT_LOGIN_REQUIRED:
-            login_script = parser_script.resolve().with_name("somark_auth.py")
+            login_script = parser_script.with_name("somark_auth.py")
             raise ValueError(
                 f'Log in to SoMark first: "{sys.executable}" "{login_script}" login\n'
                 "Or provide a matching SoMark JSON file"
@@ -123,8 +137,12 @@ def figure_words(words):
     return items
 
 
-def add_page(page, geometry, record, ocr, include_figures):
+def add_page(page, geometry, record, ocr, include_figures, *, word_tracing=True):
     scale = coordinate_size(record, geometry)
+    orientation = record.get("orientation")
+    trace_source_page = orientation is None or (
+        isinstance(orientation, dict) and orientation.get("bbox_space") == "source_page"
+    )
     native = read_text_layer(page, geometry)
     placements, reports = [], []
     image = None
@@ -154,8 +172,32 @@ def add_page(page, geometry, record, ocr, include_figures):
         if covers_block(box, native, expected):
             report.update(status="native", bbox=box)
             continue
+        traced, total = {}, 0
+        if word_tracing and trace_source_page and not (figure or formula) and block.get("chars"):
+            spans = trace_spans(block, expected, geometry, scale, layout)
+            if spans:
+                traced, total = locate_tokens(rows, box, layout, spans)
+        tightened = set()
+        if ocr.binary:
+            for offset, (placement, raw_ranges) in traced.items():
+                if not AMOUNT.fullmatch(placement.text) or len(placement.segments) != len(placement.text):
+                    continue
+                if image is None:
+                    image = image_for(page)
+                left, top, right, bottom = placement.bbox
+                margin = (bottom - top) / 3
+                region = left - margin, top, right + margin, bottom
+                try:
+                    local_glyphs, _ = ocr.scan(image, geometry.size, region, single_line=True)
+                except (OSError, subprocess.SubprocessError, ParseError):
+                    continue
+                refined = refine_amount(placement, local_glyphs)
+                if refined != placement:
+                    traced[offset] = refined, raw_ranges
+                    tightened.add(offset)
+        fully_traced = bool(traced) and len(traced) == total
         glyphs, words = [], []
-        if ocr.binary and (figure or not formula):
+        if ocr.binary and not formula and not fully_traced:
             if image is None:
                 image = image_for(page)
             try:
@@ -167,13 +209,30 @@ def add_page(page, geometry, record, ocr, include_figures):
         elif formula:
             items = rough_lines(rows, box)
             report["formula_source"] = {"format": block.get("format"), "content": block.get("content")}
+        elif fully_traced:
+            items = [placement for placement, _ in traced.values()]
         else:
             items = align(rows, box, glyphs, words, table=table, layout=layout)
+            if traced:
+                items = merge_positions(items, traced)
         if not items:
             report.update(status="skipped", bbox=box, reason="no recoverable image text")
             continue
         block_text = expected if not figure else " ".join(p.text for p in items)
-        report.update(status="added", bbox=box, text=block_text, ranges=[asdict(item) for item in items])
+        ranges = []
+        for item in items:
+            result = asdict(item)
+            if item.precision == "somark":
+                result["source_ranges_utf16"] = traced[item.offset][1]
+                result["position_granularity"] = (
+                    "character" if all(len(text) == 1 for text, _ in item.segments) else "range"
+                )
+                if item.offset in tightened:
+                    result["position_source"] = "somark_and_local_ocr"
+            if not item.segments:
+                result.pop("segments")
+            ranges.append(result)
+        report.update(status="added", bbox=box, text=block_text, ranges=ranges)
         placements.extend(items)
     return geometry, placements, reports
 
@@ -275,7 +334,7 @@ def convert(source, target, report, args, ocr):
                 if (args.geometry == "ocr" or args.image_ocr) and not ocr.binary:
                     raise ValueError(f"Local OCR is required: {ocr.note}")
                 used_somark = args.json is None
-                payload = (parse_source(source, args.parser_script) if used_somark
+                payload = (parse_source(source, args.parser_script, word_tracing=args.geometry == "auto") if used_somark
                            else json.loads(args.json.read_text(encoding="utf-8-sig")))
                 records = read_pages(payload, source, num_pages, original_hash)
                 for check in checks:
@@ -284,7 +343,10 @@ def convert(source, target, report, args, ocr):
                     if check["status"] == "blank" or (check["status"] == "readable" and not args.force_parse):
                         placements, blocks = [], []
                     else:
-                        _, placements, blocks = add_page(rendered[number], geometry, records[number], ocr, args.image_ocr)
+                        _, placements, blocks = add_page(
+                            rendered[number], geometry, records[number], ocr, args.image_ocr,
+                            word_tracing=args.geometry == "auto",
+                        )
                     if placements:
                         plans[number] = geometry, placements
                     report_pages.append({"page_num": number, "size": geometry.size, "blocks": blocks})
@@ -384,7 +446,7 @@ def main():
     parser.add_argument("-o", "--output", type=Path, help="New PDF for a single file, or output directory for a batch")
     parser.add_argument("--report", type=Path, help="Position report for one PDF, or batch manifest path")
     parser.add_argument("--geometry", choices=["auto", "ocr", "block"], default="auto",
-                        help="Use OCR when available, require the OCR dependency, or rely on block positions")
+                        help="Prefer SoMark tracing with local fallback, require local OCR, or use block positions")
     parser.add_argument("--ocr-lang", default="eng", help="Tesseract installed language codes, e.g. chi_sim+eng")
     parser.add_argument("--image-ocr", action="store_true", help="Also OCR text inside figure regions locally")
     parser.add_argument("--force-parse", action="store_true", help="Continue even when the original text layer passes preflight")
