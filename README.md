@@ -67,6 +67,22 @@ The image-parser skill goes further: it returns every text block with its exact 
 
 ---
 
+## Optional parsing features
+
+Both are off by default, and your agent turns them on only when you ask. Most documents need neither.
+
+| Feature | Ask for it when | What to say | What changes |
+| --- | --- | --- | --- |
+| Page rotation (`enable_page_rotate`) | Scanned or photographed pages are sideways or upside down, or the parsed text comes out garbled or in the wrong order | "The pages are upside down, turn on page rotation" | Pages are turned upright before parsing. Coordinates still refer to the original page |
+| Word tracing (`enable_word_tracing`) | You need the position of individual characters, for example to highlight a word in the original or jump to it | "Parse this with word tracing" | The saved JSON file gets the coordinates of each character and becomes several times larger |
+
+- Mention sideways pages before parsing: parsing the same file again uses quota again.
+- Available in `somark-document-parser`, `image-parser`, `document-diff`, `contract-reviewer`, `resume-parser`, `tender-analyzer`, `paper-digest`, `financial-report-analyzer`, `pitch-screener`.
+- The free tier does not support them: they are ignored and the document is parsed as usual. Use the official API.
+- A private deployment has to support these features itself.
+
+---
+
 ## Setup
 
 Log in once per machine. The login covers every skill, and the skill guides you through it on first use: it opens the SoMark page in your browser, you choose a project and approve.

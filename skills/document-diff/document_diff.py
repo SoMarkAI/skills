@@ -46,6 +46,8 @@ DEFAULT_FEATURE_CONFIGS = {
     "enable_table_image": True,
     "enable_image_understanding": True,
     "keep_header_footer": False,
+    "enable_word_tracing": False,
+    "enable_page_rotate": False,
 }
 
 
@@ -348,6 +350,17 @@ async def main() -> None:
             print(f"功能配置{k}的值必须是布尔值，当前值: {v}, 类型: {type(v)}")
             raise SystemExit(1)
 
+    # 字符级回溯：只在开启时发送；chars 只在 JSON 里，开启时一并请求 json
+    if not feature_config.get("enable_word_tracing"):
+        feature_config = {k: v for k, v in feature_config.items() if k != "enable_word_tracing"}
+    elif "json" not in output_formats:
+        output_formats = [*output_formats, "json"]
+    # 页面方向矫正：默认关。后端可能默认开，所以关闭也要明说；私有部署可能不认识这个键，只在开启时发送
+    page_rotate = feature_config.get("enable_page_rotate", False)
+    feature_config = {k: v for k, v in feature_config.items() if k != "enable_page_rotate"}
+    if page_rotate or somark.tier != "private":
+        feature_config["enable_page_rotate"] = page_rotate
+
     print(f"\n开始解析文档对...")
     start = time.time()
 
@@ -370,6 +383,13 @@ async def main() -> None:
     # 保存各自的 markdown
     (output_dir / f"{file1.stem}.md").write_text(md1, encoding="utf-8")
     (output_dir / f"{file2.stem}.md").write_text(md2, encoding="utf-8")
+
+    # 开启字符级回溯时 chars 只在 JSON 里，必须落盘
+    if feature_config.get("enable_word_tracing"):
+        for path, outputs in ((file1, outputs1), (file2, outputs2)):
+            (output_dir / f"{path.stem}.json").write_text(
+                json.dumps(outputs.get("json", {}), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
 
     # 生成差异报告
     report = build_diff_report(file1, file2, md1, md2)

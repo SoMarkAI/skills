@@ -67,6 +67,22 @@ image-parser skill 进一步提供每个文本块在原图上的像素坐标，�
 
 ---
 
+## 可选解析功能
+
+两个功能默认都关闭，只有你提出要求时 Agent 才会打开。大多数文档不需要。
+
+| 功能 | 什么时候需要 | 可以这样说 | 打开后的变化 |
+| --- | --- | --- | --- |
+| 旋转检测（`enable_page_rotate`） | 扫描件或拍照的页面横着、倒着，或者解析出来文字错乱、顺序不对 | “页面是倒的，打开旋转检测再解析” | 解析前先把页面转正，返回的坐标仍以原页面为准 |
+| 字符级回溯（`enable_word_tracing`） | 需要逐字定位，例如在原文上高亮某个词、点击跳转到原文位置 | “解析这个文件，打开字符级回溯” | 保存的 JSON 文件里多出每个字符的坐标，文件会增大数倍 |
+
+- 页面方向不对时，请在解析前就说明：同一个文件重新解析会再次消耗额度。
+- 支持的 Skill：`somark-document-parser`、`image-parser`、`document-diff`、`contract-reviewer`、`resume-parser`、`tender-analyzer`、`paper-digest`、`financial-report-analyzer`、`pitch-screener`。
+- 免费档不支持这两个功能：打开后会被忽略，文档照常解析。需要时请使用官方 API。
+- 私有部署需要自身支持这两个功能。
+
+---
+
 ## 配置
 
 每台机器登录一次，所有 Skill 共用。首次使用时 Skill 会引导你：在浏览器打开 SoMark 授权页，选择项目并同意即可。

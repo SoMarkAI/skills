@@ -153,6 +153,14 @@ Supported keys and defaults:
 | `enable_table_image`             | `true`  | Include table image output                |
 | `enable_image_understanding`     | `true`  | Enable image understanding features       |
 | `keep_header_footer`             | `false` | Preserve header and footer content        |
+| `enable_word_tracing` | `false` | Character-level coordinates (`chars`) in the JSON output |
+| `enable_page_rotate` | `false` | Turn sideways or upside-down pages upright before parsing |
+
+Turn on `enable_word_tracing` only when the user asks for character or word positions: `--feature-config '{"enable_word_tracing": true}'` (the other switches keep their defaults). Each text block in the JSON file then has `chars`: `[start, end, x1, y1, x2, y2]`, with `start`/`end` a UTF-16 half-open range in that block's `content` and the box in `page_size` pixels. `json` is added to the output formats automatically. The JSON file becomes several times larger.
+
+Turn on `enable_page_rotate` only when the user asks for it or says that pages are sideways or upside down. Pass it in `--feature-config` the same way. Coordinates in the result still refer to the page as it is in the original file, not to the upright page. `orientation` of the page in the JSON output has the angle.
+
+The free tier (`oxr`) accepts `enable_word_tracing` and `enable_page_rotate` but ignores them. When the user asks for either one there, say so and offer the official API (`python somark_auth.py use api`, then log in) instead of reporting a failure.
 
 Example:
 
