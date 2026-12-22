@@ -40,12 +40,18 @@ When you share a document with your AI agent, SoMark parses it into structured M
 
 The image-parser skill goes further: it returns every text block with its exact pixel coordinates on the original image, enabling field extraction, region location, and document automation.
 
-**Supported formats:**
+**Supported input formats**
 
-| Type      | Formats                                          |
-| --------- | ------------------------------------------------ |
-| Documents | PDF, DOC, DOCX, PPT, PPTX                        |
-| Images    | PNG, JPG, JPEG, BMP, TIFF, WEBP, HEIC, HEIF, GIF |
+| File type | Extensions | Skills |
+| --- | --- | --- |
+| PDF | PDF | All parsing skills except `image-parser` |
+| Word | DOC, DOCX | All parsing skills except `image-parser` and `pitch-screener` |
+| PowerPoint | PPT, PPTX | `somark-document-parser`, `get-catalog-tree`, `document-diff`, `pitch-screener` |
+| Excel | XLS, XLSX, XLSM | `get-catalog-tree` only |
+| Common images | PNG, JPG, JPEG, BMP, TIFF, WEBP, HEIC, HEIF, GIF | All parsing skills |
+| Other images | JP2, DIB, PPM, PGM, PBM, XPM, TGA, DDS, XBM | `somark-document-parser`, `get-catalog-tree` |
+
+These formats apply to the 10 skills that call the SoMark API directly. On the free tier, the scripts accept only PDF, PNG, JPG, JPEG, BMP, TIFF, and WEBP, subject to each skill’s restrictions. For TIFF images, use the `.tiff` extension.
 
 **Example triggers:**
 

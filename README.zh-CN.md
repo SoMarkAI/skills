@@ -40,12 +40,18 @@ npx skills add https://github.com/SoMarkAI/skills
 
 image-parser skill 进一步提供每个文本块在原图上的像素坐标，支持字段提取、区域定位和文档自动化等场景。
 
-**支持格式：**
+**支持的输入格式**
 
-| 类型 | 格式                                             |
-| ---- | ------------------------------------------------ |
-| 文档 | PDF, DOC, DOCX, PPT, PPTX                        |
-| 图片 | PNG, JPG, JPEG, BMP, TIFF, WEBP, HEIC, HEIF, GIF |
+| 文件类型 | 扩展名 | 适用技能 |
+| --- | --- | --- |
+| PDF | PDF | 除 `image-parser` 外的所有解析技能 |
+| Word | DOC、DOCX | 除 `image-parser` 和 `pitch-screener` 外的所有解析技能 |
+| PowerPoint | PPT、PPTX | `somark-document-parser`、`get-catalog-tree`、`document-diff`、`pitch-screener` |
+| Excel | XLS、XLSX、XLSM | 仅 `get-catalog-tree` |
+| 常见图片 | PNG、JPG、JPEG、BMP、TIFF、WEBP、HEIC、HEIF、GIF | 所有解析技能 |
+| 其他图片 | JP2、DIB、PPM、PGM、PBM、XPM、TGA、DDS、XBM | `somark-document-parser`、`get-catalog-tree` |
+
+上表适用于直接调用 SoMark API 的 10 个解析技能。使用免费档时，脚本仅接受 PDF、PNG、JPG、JPEG、BMP、TIFF、WEBP，且仍受各技能的格式限制。TIFF 图片请使用 `.tiff` 扩展名。
 
 **触发示例：**
 
