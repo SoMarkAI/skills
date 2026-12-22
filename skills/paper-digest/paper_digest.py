@@ -137,7 +137,9 @@ def parse_args() -> argparse.Namespace:
 def task_data(body: dict) -> dict:
     # Do not echo remote messages, document text, or credentials to the terminal.
     code = body.get("code", 0)
-    if type(code) is not int or code != 0:
+    # Deployments can return a JSON string or use HTTP-style success codes.
+    # Both the task ID and the result schema are checked independently.
+    if type(code) not in (int, str) or code not in (0, "0", 200, "200"):
         detail = f"（错误码 {code}）" if type(code) is int and 0 < code < 1000000 else ""
         raise RuntimeError(f"SoMark 请求失败{detail}")
     if not isinstance(body.get("data"), dict):
@@ -186,7 +188,7 @@ async def poll_task(session: aiohttp.ClientSession, somark: somark_auth.Connecti
         if data.get("task_id", task_id) != task_id:
             raise RuntimeError("SoMark 返回的任务编号与提交的任务不符")
         status = data.get("status")
-        if status in ("QUEUING", "PROCESSING", "PARSING"):
+        if status in ("QUEUING", "PROCESSING", "PARSING", "PENDING", "QUEUED", "RUNNING"):
             continue
         if status == "FAILED":
             raise RuntimeError(f"SoMark 任务失败: task_id={task_id}")
@@ -205,6 +207,9 @@ def encode_output(name: str, value: Any) -> bytes:
             if not isinstance(value, str) or "\x00" in value or "\x1b" in value:
                 raise RuntimeError("SoMark 返回的 Markdown 缺失或包含无效内容")
             return value.encode("utf-8")
+        # Some private servers encode the JSON output once inside the response.
+        if name == "json" and isinstance(value, str):
+            value = json.loads(value)
         if name != "json" or not isinstance(value, (dict, list)):
             raise RuntimeError("SoMark 返回的 JSON 缺失或格式无效")
         # Compact encoding prevents indentation from amplifying deeply nested data.

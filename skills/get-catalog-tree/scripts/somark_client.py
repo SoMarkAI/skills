@@ -208,6 +208,8 @@ def parse_document(
         somark = somark_auth.connect(base_url, api_key)
     except somark_auth.LoginRequired as exc:
         raise SoMarkLoginRequired(str(exc)) from exc
+    except somark_auth.AuthError as exc:
+        raise SoMarkError(str(exc)) from exc
 
     task_id = submit_parse(file_path, somark)
     return poll_parse(

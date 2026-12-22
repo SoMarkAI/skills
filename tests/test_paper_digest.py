@@ -17,6 +17,9 @@ class PaperResponses(unittest.IsolatedAsyncioTestCase):
     async def test_reject_bad_submission_without_disclosing_remote_text(self):
         for body in (
             {"code": 1107, "message": "sensitive"},
+            {"code": False, "data": {"task_id": "t1"}},
+            {"code": 0.0, "data": {"task_id": "t1"}},
+            {"code": "500", "data": {"task_id": "t1"}},
             {"data": ["sensitive"]},
             {"data": {"task_id": "sensitive\x1b[1m"}},
             {"data": {"task_id": "sensitive" * 32}},
@@ -37,6 +40,17 @@ class PaperResponses(unittest.IsolatedAsyncioTestCase):
             ]))
             actual = await paper.poll_task(None, connection, "t1", max_retries=4, interval=0)
             self.assertEqual(actual, outputs)
+
+    async def test_compatible_task_codes_and_transient_states(self):
+        outputs = {"markdown": "研究", "json": {}}
+        for code in ("0", 0, 200, "200"):
+            connection = Mock(post=AsyncMock(side_effect=[
+                {"code": code, "data": {"task_id": "t1"}},
+                *({"code": code, "data": {"status": state}} for state in ("PENDING", "QUEUED", "RUNNING")),
+                {"code": code, "data": {"status": "SUCCESS", "result": {"outputs": outputs}}},
+            ]))
+            task_id = await paper.submit_task(None, connection, Path("study.pdf"), ["json"], {}, {})
+            self.assertEqual(await paper.poll_task(None, connection, task_id, interval=0), outputs)
 
     async def test_reject_unrelated_or_malformed_task(self):
         for data in (
@@ -80,6 +94,13 @@ class PaperOutputs(unittest.TestCase):
                 self.save(outputs)
             self.assertEqual(previous.read_text(encoding="utf-8"), "original")
             self.assertEqual(list(self.out.iterdir()), [previous])
+
+    def test_serialized_json_is_validated_and_written_as_an_object(self):
+        summary = self.save({"json": '{"pages":[]}'}, formats=["json"])
+        self.assertEqual(json.loads(Path(summary["json"]).read_text()), {"pages": []})
+        for value in ('"plain text"', 'null', 'false', '42', 'not JSON'):
+            with self.assertRaises(RuntimeError):
+                self.save({"json": value}, formats=["json"])
 
     def test_limit_counts_utf8_bytes_across_requested_files(self):
         with patch.object(paper.somark_auth, "MAX_RESPONSE_BYTES", 4):

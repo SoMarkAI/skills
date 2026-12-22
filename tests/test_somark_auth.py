@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -773,6 +774,21 @@ class TierTest(AuthTest):
         self.assertEqual(private.requests, [])
         os.environ["SOMARK_PRIVATE_API_KEY"] = self.PRIVATE_KEY
         self.assertEqual(self.connect()._api_key, self.PRIVATE_KEY)
+
+    def test_catalog_reports_private_key_migration_without_traceback(self):
+        source = self.home / "sample.pdf"
+        source.write_bytes(plain_pdf(1))
+        cli = ROOT / "skills/get-catalog-tree/scripts/get_catalog_tree.py"
+        result = subprocess.run(
+            [sys.executable, str(cli), "-f", str(source), "-o", str(self.home / "out")],
+            env={"PATH": os.environ["PATH"], "HOME": str(self.home), "SOMARK_API_KEY": KEY,
+                 "SOMARK_BASE_URL": "https://private.example/api/v1"},
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SOMARK_PRIVATE_API_KEY", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn(KEY, result.stderr)
 
     def test_refuse_invalid_even_when_preconfigured(self):
         for address in ("http://intranet.example/api/v1", "https://user:pw@private.example",
