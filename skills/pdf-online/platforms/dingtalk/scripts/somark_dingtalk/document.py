@@ -21,9 +21,9 @@ import re
 import tempfile
 from time import monotonic, sleep
 from typing import Any, Callable, Iterable, Mapping, Sequence
-from urllib.parse import urlsplit
 from uuid import uuid4
 
+from . import image_target
 from .artifacts import RouteName, RouteResult, RouteTarget, SourceArtifacts
 from .dws_runner import DwsRunResult, DwsRunner
 from .errors import ErrorKind, StructuredError, redact_sensitive
@@ -1325,19 +1325,8 @@ def _extract_table_rich_text_specs(
 
 
 def _validate_document_image_urls(markdown: str) -> None:
-    local_urls = [
-        match.group("url")
-        for match in _IMAGE_RE.finditer(markdown)
-        if urlsplit(match.group("url")).scheme.casefold() not in {"http", "https"}
-    ]
-    if not local_urls:
-        return
-    preview = ", ".join(dict.fromkeys(local_urls[:3]))
-    raise ValueError(
-        "the DingTalk document route requires HTTP(S) image URLs; "
-        f"found local/relative image references: {preview}. "
-        "Parse once with Markdown + JSON and element_formats.image=url; do not request ZIP."
-    )
+    for match in _IMAGE_RE.finditer(markdown):
+        image_target(match.group("url"))
 
 
 def _augment_images(

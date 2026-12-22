@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 import mimetypes
 from pathlib import Path
 import re
 from time import monotonic, sleep
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
 
+from . import download_remote_image, stage_local_image
 from .artifacts import RouteName, RouteResult, RouteTarget, SourceArtifacts
 from .dws_runner import DwsRunResult, DwsRunner
 from .errors import ErrorKind, StructuredError, redact_sensitive
@@ -22,16 +20,6 @@ from .sheet_reconstruct import is_remote_image_reference
 
 _CELL_RE = re.compile(r"^([A-Z]+)([1-9][0-9]*)$")
 _RANGE_RE = re.compile(r"^([A-Z]+)([1-9][0-9]*):([A-Z]+)([1-9][0-9]*)$")
-_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".heic"}
-_CONTENT_TYPE_EXTENSIONS = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/bmp": ".bmp",
-    "image/tiff": ".tiff",
-    "image/webp": ".webp",
-    "image/heic": ".heic",
-}
 _MAX_IMAGE_BYTES = 50 * 1024 * 1024
 
 
@@ -39,50 +27,6 @@ class _RouteFailure(RuntimeError):
     def __init__(self, error: StructuredError) -> None:
         super().__init__(error.message)
         self.error = error
-
-
-def download_remote_image(
-    reference: str,
-    destination_dir: Path,
-    *,
-    timeout: float = 30.0,
-    max_bytes: int = _MAX_IMAGE_BYTES,
-) -> Path:
-    """Materialize one SoMark table-image URL after the preview is ready."""
-
-    if not is_remote_image_reference(reference):
-        raise ValueError("image reference is not an HTTP(S) URL")
-    parsed = urlparse(reference.strip())
-    if parsed.username or parsed.password:
-        raise ValueError("image URL must not contain credentials")
-    request = Request(reference, headers={"User-Agent": "SoMark-DingTalk-Adapter/1"})
-    destination_dir.mkdir(parents=True, exist_ok=True)
-    with urlopen(request, timeout=timeout) as response:
-        content_type = str(response.headers.get("Content-Type", ""))
-        content_type = content_type.split(";", 1)[0].strip().casefold()
-        suffix = Path(parsed.path).suffix.casefold()
-        if suffix not in _IMAGE_EXTENSIONS:
-            suffix = _CONTENT_TYPE_EXTENSIONS.get(content_type, "")
-        if not suffix or (
-            content_type and not content_type.startswith("image/")
-            and Path(parsed.path).suffix.casefold() not in _IMAGE_EXTENSIONS
-        ):
-            raise ValueError(f"remote resource is not a supported image: {content_type or 'unknown'}")
-        content_length = response.headers.get("Content-Length")
-        if content_length and int(content_length) > max_bytes:
-            raise ValueError("remote image exceeds the download size limit")
-        body = bytearray()
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
-            body.extend(chunk)
-            if len(body) > max_bytes:
-                raise ValueError("remote image exceeds the download size limit")
-    digest = sha256(reference.encode("utf-8")).hexdigest()[:20]
-    destination = destination_dir / f"remote_{digest}{suffix}"
-    destination.write_bytes(body)
-    return destination
 
 
 def _container(payload: Any) -> Mapping[str, Any]:
@@ -606,16 +550,22 @@ def enhance_sheet_route(
         uploaded_images = []
         for image in worksheet.images:
             image_path = Path(image.local_path) if image.local_path else None
-            if image_path is None or not image_path.is_file():
+            if image_path is not None and image_path.is_file():
+                try:
+                    image_path = stage_local_image(image_path, image_cache_dir, _MAX_IMAGE_BYTES)
+                except (OSError, ValueError):
+                    enhancement_failures.append(f"{label_prefix}image_{image.cell}: invalid local image")
+                    continue
+            else:
                 reference = image.source_reference.strip()
                 if reference in downloaded_images:
                     image_path = downloaded_images[reference]
                 elif is_remote_image_reference(reference):
                     try:
                         image_path = download_remote_image(reference, image_cache_dir)
-                    except (OSError, ValueError) as exc:
+                    except (OSError, ValueError):
                         enhancement_failures.append(
-                            f"{label_prefix}image_{image.cell}: remote image download failed: {exc}"
+                            f"{label_prefix}image_{image.cell}: remote image download failed"
                         )
                         continue
                     downloaded_images[reference] = image_path

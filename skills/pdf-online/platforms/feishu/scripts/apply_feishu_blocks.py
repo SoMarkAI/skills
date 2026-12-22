@@ -6,21 +6,19 @@ from __future__ import annotations
 import argparse
 import copy
 from collections import Counter
-import ipaddress
 import json
-import mimetypes
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from secure_images import download_remote_image
 
 
 DOCUMENT_RE = re.compile(r"(?:/docx/)?(?P<token>[A-Za-z0-9]{10,})")
@@ -85,12 +83,15 @@ def _decode_cli_json(output: str) -> Any:
         raise direct_error
 
 
-def _run_lark(arguments: list[str], body: dict[str, Any] | None = None) -> Any:
+def _run_lark(
+    arguments: list[str], body: dict[str, Any] | None = None, *, cwd: Path | None = None
+) -> Any:
     environment = os.environ.copy()
     environment["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
     environment["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
     completed = subprocess.run(
         [*_lark_command(), *arguments],
+        cwd=cwd,
         input=json.dumps(body, ensure_ascii=False) if body is not None else None,
         capture_output=True,
         text=True,
@@ -232,79 +233,6 @@ def _remove_text_marker(
         text_run["content"] = content.replace(marker, "", 1)
         return updated, True
     return updated, False
-
-
-def _validate_public_image_url(value: str) -> urllib.parse.ParseResult:
-    parsed = urllib.parse.urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("table image URL must use public HTTP(S)")
-    if parsed.username or parsed.password:
-        raise ValueError("table image URL must not contain credentials")
-    try:
-        default_port = 443 if parsed.scheme == "https" else 80
-        addresses = socket.getaddrinfo(parsed.hostname, parsed.port or default_port)
-    except socket.gaierror as exc:
-        raise ValueError("table image host could not be resolved") from exc
-    for address in addresses:
-        ip = ipaddress.ip_address(address[4][0])
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            raise ValueError("table image URL resolved to a non-public address")
-    return parsed
-
-
-class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        _validate_public_image_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _download_table_image(url: str, directory: Path) -> Path:
-    parsed = _validate_public_image_url(url)
-    suffix = Path(parsed.path).suffix.lower()
-    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
-        suffix = ".img"
-    target = directory / f"table-image{suffix}"
-    opener = urllib.request.build_opener(_PublicRedirectHandler())
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "somark-to-feishu/0.3"},
-    )
-    total = 0
-    with opener.open(request, timeout=30) as response, target.open("wb") as stream:
-        final_url = response.geturl()
-        _validate_public_image_url(final_url)
-        declared = response.headers.get("Content-Length")
-        if declared:
-            try:
-                declared_size = int(declared)
-            except ValueError:
-                declared_size = 0
-            if declared_size > MAX_TABLE_IMAGE_BYTES:
-                raise ValueError("table image exceeds the 20 MB limit")
-        content_type = str(response.headers.get("Content-Type") or "").split(";", 1)[0]
-        if content_type and not content_type.startswith("image/"):
-            raise ValueError(f"table image URL returned {content_type}")
-        for chunk in iter(lambda: response.read(1024 * 1024), b""):
-            total += len(chunk)
-            if total > MAX_TABLE_IMAGE_BYTES:
-                raise ValueError("table image exceeds the 20 MB limit")
-            stream.write(chunk)
-    if not total:
-        raise ValueError("table image download was empty")
-    if target.suffix == ".img" and content_type:
-        guessed = mimetypes.guess_extension(content_type)
-        if guessed:
-            renamed = target.with_suffix(guessed)
-            target.rename(renamed)
-            target = renamed
-    return target
 
 
 def _media_token(value: Any) -> str:
@@ -1147,7 +1075,9 @@ def _apply_table_image(
     child_index = int(spec.get("index") or 0)
     image_block_id = ""
     with tempfile.TemporaryDirectory(prefix="somark-feishu-table-image-") as directory:
-        local_image = _download_table_image(source_url, Path(directory))
+        local_image = download_remote_image(
+            source_url, Path(directory), max_bytes=MAX_TABLE_IMAGE_BYTES
+        )
         created = _run_lark(
             [
                 "api",
@@ -1179,7 +1109,7 @@ def _apply_table_image(
                     "docs",
                     "+media-upload",
                     "--file",
-                    str(local_image),
+                    f"./{local_image.name}",
                     "--parent-type",
                     "docx_image",
                     "--parent-node",
@@ -1188,7 +1118,8 @@ def _apply_table_image(
                     identity,
                     "--format",
                     "json",
-                ]
+                ],
+                cwd=local_image.parent,
             )
             replacement: dict[str, Any] = {"token": _media_token(uploaded)}
             caption = str(spec.get("caption") or "").strip()
