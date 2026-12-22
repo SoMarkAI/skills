@@ -97,8 +97,8 @@ To log in yourself, run this in the directory of any installed skill that has a 
 
 ```bash
 pip install keyring
-python somark_auth.py login --region cn   # mainland China (somark.cn)
-python somark_auth.py login --region ai   # outside mainland China (somark.ai)
+python somark_auth.py login --region cn       # mainland China (somark.cn)
+python somark_auth.py login --region global   # outside mainland China (somark.ai)
 ```
 
 `python somark_auth.py usage` shows remaining pages and usage per project, `python somark_auth.py status` shows the login in use, and `python somark_auth.py logout` revokes it. The login is kept in the system credential store (Windows Credential Manager, macOS Keychain, Secret Service), never in a file.

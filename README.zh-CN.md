@@ -51,7 +51,7 @@ image-parser skill 进一步提供每个文本块在原图上的像素坐标，�
 | 常见图片 | PNG、JPG、JPEG、BMP、TIFF、WEBP、HEIC、HEIF、GIF | 所有解析技能 |
 | 其他图片 | JP2、DIB、PPM、PGM、PBM、XPM、TGA、DDS、XBM | `somark-document-parser`、`get-catalog-tree` |
 
-上表适用于直接调用 SoMark API 的 10 个解析技能。使用免费档时，脚本仅接受 PDF、PNG、JPG、JPEG、BMP、TIFF、WEBP，且仍受各技能的格式限制。TIFF 图片请使用 `.tiff` 扩展名。
+上表适用于直接调用 SoMark API 的 10 个解析技能。使用 OXR 免费服务时，脚本仅接受 PDF、PNG、JPG、JPEG、BMP、TIFF、WEBP，且仍受各技能的格式限制。TIFF 图片请使用 `.tiff` 扩展名。
 
 **触发示例：**
 
@@ -84,7 +84,7 @@ image-parser skill 进一步提供每个文本块在原图上的像素坐标，�
 
 - 页面方向不对时，请在解析前就说明：同一个文件重新解析会再次消耗额度。
 - 支持的 Skill：`somark-document-parser`、`image-parser`、`document-diff`、`contract-reviewer`、`resume-parser`、`tender-analyzer`、`paper-digest`、`financial-report-analyzer`、`pitch-screener`。
-- 免费档不支持这两个功能：打开后会被忽略，文档照常解析。需要时请使用官方 API。
+- OXR 免费服务不支持这两个功能：打开后会被忽略，文档照常解析。需要时请使用官方 API。
 - 私有部署需要自身支持这两个功能。
 
 ---
@@ -97,8 +97,8 @@ image-parser skill 进一步提供每个文本块在原图上的像素坐标，�
 
 ```bash
 pip install keyring
-python somark_auth.py login --region cn   # 中国大陆（somark.cn）
-python somark_auth.py login --region ai   # 中国大陆以外（somark.ai）
+python somark_auth.py login --region cn       # 中国大陆（somark.cn）
+python somark_auth.py login --region global   # 中国大陆以外（somark.ai）
 ```
 
 `python somark_auth.py usage` 查看剩余页数和各项目用量，`python somark_auth.py status` 查看当前使用的登录，`python somark_auth.py logout` 撤销登录。登录只保存在系统凭据库（Windows 凭据管理器、macOS 钥匙串、Secret Service），不会写入文件。

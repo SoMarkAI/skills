@@ -326,7 +326,7 @@ python somark_auth.py login
 
 - The command waits for the user, up to 10 minutes. Run it in the background or with a timeout of at least 10 minutes, and do not stop it early.
 - It opens the browser and prints `verification_uri` and `verification_code`. Show both to the user at once. Ask them to check that the page shows the same code, choose a project, and approve. Never approve for them.
-- `--region cn` logs in to https://somark.cn (mainland China) and `--region ai` to https://somark.ai (outside mainland China). Without it, the language of the machine decides.
+- `--region cn` logs in to https://somark.cn (mainland China) and `--region global` to https://somark.ai (outside mainland China). Without it, the language of the machine decides.
 - If the Python package `keyring` is missing, install it with `python -m pip install keyring` in the same environment, then log in again.
 
 The login is complete when the command prints `已登录` or `Logged in`.

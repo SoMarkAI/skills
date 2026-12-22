@@ -162,6 +162,61 @@ class AuthTest(unittest.TestCase):
 
 
 class LoginTest(AuthTest):
+    @patch.object(somark_auth, "_revoke", return_value=True)
+    @patch.object(somark_auth, "_wait_for_approval")
+    @patch.object(somark_auth, "_request_approval")
+    def test_login_regions_and_language_defaults(self, request, approve, revoke):
+        del os.environ["SOMARK_AUTH_ORIGIN"]
+        cases = (
+            ("zh", "global", "somark.ai"), ("en", "cn", "somark.cn"),
+            ("en", None, "somark.ai"), ("zh", None, "somark.cn"),
+        )
+        for lang, region, domain in cases:
+            os.environ["SOMARK_LANG"] = lang
+            args = ["login", "--no-open"] + (["--region", region] if region else [])
+            request.return_value = {"verification_uri": f"https://{domain}/authorize", "verification_code": "test"}
+            approve.return_value = {
+                "status": "approved", "session_id": 7, "base_url": f"https://{domain}/api/v1",
+                "access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 900,
+            }
+            with self.subTest(lang=lang, region=region), contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(somark_auth.main(args), 0)
+                self.assertEqual(request.call_args.args[0], f"https://{domain}")
+                expected = "global" if domain == "somark.ai" else "cn"
+                self.assertEqual(somark_auth._saved_session()["site"], expected)
+                self.assertEqual(somark_auth._active_oxr_url(), f"https://free-oxr.{domain}/api/v1")
+                if region is None:
+                    self.assertIn("--region global" if lang == "zh" else "--region cn", output.getvalue())
+
+    def test_existing_international_login_renews_and_revokes_on_global_site(self):
+        self.login()
+        previous = {**self.session(), "site": "ai", "base_url": "https://somark.ai/api/v1"}
+        self.keyring.entries.clear()
+        self.keyring.set_password(somark_auth.SERVICE, "ai:somark-skills", json.dumps(previous))
+        somark_auth._write_state(sessions={somark_auth.CLIENT_ID: "ai"})
+        del os.environ["SOMARK_AUTH_ORIGIN"]
+        self.assertEqual(somark_auth._active_oxr_url(), "https://free-oxr.somark.ai/api/v1")
+        session = somark_auth._saved_session()
+        self.assertEqual(session["site"], "global")
+        renewed = {"data": {"access_token": "access-2", "refresh_token": "refresh-2"}}
+        with patch.object(somark_auth, "_post_json", return_value=(200, renewed, 0)) as post:
+            somark_auth._refresh(session)
+            self.assertEqual(post.call_args.args[0], "https://somark.ai/api/v2/integration_auth/refresh")
+            self.assertEqual(somark_auth._saved_session()["access_token"], "access-2")
+            with contextlib.redirect_stdout(io.StringIO()):
+                somark_auth.logout()
+            self.assertEqual(post.call_args.args[0], "https://somark.ai/api/v2/integration_auth/revoke")
+        self.assertEqual(self.keyring.entries, {})
+        self.assertIsNone(somark_auth._saved_site())
+
+    def test_saved_credentials_must_match_the_site_and_client(self):
+        self.login()
+        session = self.session()
+        for changed in ({"site": "ai"}, {"client_id": "another-client"}):
+            with self.subTest(changed=changed):
+                self.keyring.set_password(somark_auth.SERVICE, "cn:somark-skills", json.dumps({**session, **changed}))
+                self.assertIsNone(somark_auth._saved_session())
+
     def test_saves_the_session_in_the_credential_store_only(self):
         output = self.login()
         self.assertIn("ABCD-EFGH", output)
@@ -674,7 +729,7 @@ class TierTest(AuthTest):
             somark_auth.logout()
         os.environ["SOMARK_LANG"] = "en"
         self.use("oxr")
-        self.assertEqual(self.connect().base_url, somark_auth.OXR_BASE_URLS["ai"])
+        self.assertEqual(self.connect().base_url, somark_auth.OXR_BASE_URLS["global"])
 
     def test_a_switch_to_private_drops_the_login_and_the_key_set_before(self):
         os.environ["SOMARK_API_KEY"] = KEY
@@ -706,12 +761,26 @@ class TierTest(AuthTest):
         self.connect().request("/parse/async_check", self.body, 5)
         self.assertEqual(private.sent(f"{API}/parse/async_check")[-1]["body"], b"task_id=t1")
 
+    def test_private_mode_explains_official_services_without_echoing_the_url(self):
+        for lang, message in (("zh", "私有化部署"), ("en", "private deployment")):
+            os.environ["SOMARK_LANG"] = lang
+            for host in ("somark.cn", "somark.ai", "free-oxr.somark.cn", "free-oxr.somark.ai"):
+                with self.subTest(lang=lang, host=host):
+                    address = f"https://{host}/api/v1"
+                    code, output = self.use("private", "--url", address)
+                    self.assertEqual(code, 1)
+                    self.assertIn(message, output)
+                    self.assertNotIn(address, output)
+                    self.assertIn("use api", output)
+                    self.assertIn("use oxr", output)
+        self.assertEqual(self.server.requests, [])
+
     def test_a_refused_private_address_drops_nothing(self):
         self.login()
         refused = (
             "https://somark.cn/api/v1",
             "http://somark.cn/api/v1",
-            somark_auth.OXR_BASE_URLS["ai"],
+            somark_auth.OXR_BASE_URLS["global"],
             f"{self.server.url}{API}",
             "ftp://private.example",
         )
@@ -730,11 +799,11 @@ class TierTest(AuthTest):
         os.environ["SOMARK_API_KEY"] = KEY
         code, output = self.use("api")
         self.assertEqual(code, 0)
-        self.assertIn("已经在用 api", output)
+        self.assertIn("当前服务模式为 api", output)
 
     def test_logging_in_switches_back_to_api(self):
         self.use("oxr")
-        self.assertIn("切回官网", self.login())
+        self.assertIn("切换至 SoMark 官方 API", self.login())
         self.assertEqual(somark_auth._mode(), "api")
         self.assertEqual(self.connect().token(), "access-1")
 
@@ -835,7 +904,7 @@ class TierTest(AuthTest):
         self.use("oxr")
         shown = self.status()
         self.assertTrue(shown.startswith("Ready\n"))
-        self.assertIn("档位：oxr", shown)
+        self.assertIn("服务模式：oxr", shown)
         listed = self.use()[1]
         self.assertIn("active_mode=oxr", listed)
         self.assertIn(f"base_url={somark_auth.OXR_BASE_URLS['cn']}", listed)

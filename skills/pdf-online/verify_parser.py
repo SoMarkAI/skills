@@ -12,8 +12,8 @@ from pathlib import Path
 # SoMarkAI/skills, skills/somark-document-parser 1.2.1 (LF line endings).
 EXPECTED = {
     "somark_parser.py": "53c4e7c0272f92585c74e3186ca660e5ee1dff18ae43d9146ffacf62105d09bc",
-    "somark_auth.py": "ccd4b1947dcc9ee6d039c112916da40dbf6dc1f4f7bd6fad1e2e006a90660db2",
-    "SKILL.md": "f4de32dfa89e5bf6be9f2061c1794c54c1ed455f1a61b5b7e9ab6ecea29ebb88",
+    "somark_auth.py": "f03ab81e7c07d0fc97131fbc6723c2cf71202dccb478e6d80e42718f933c8217",
+    "SKILL.md": "890227f2a1f6954ae733116e4749660586e3be7069790592e6ddc89eecfc02c5",
 }
 
 

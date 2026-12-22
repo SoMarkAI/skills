@@ -1,6 +1,6 @@
 """Log in to SoMark in the browser, and call the SoMark API with that login.
 
-    python somark_auth.py login [--region cn|ai] [--no-open] [--device-label NAME]
+    python somark_auth.py login [--region cn|global] [--no-open] [--device-label NAME]
     python somark_auth.py status [--output text|json]
     python somark_auth.py logout
     python somark_auth.py usage [--project-id ID] [--start-date D] [--end-date D] [--output text|json]
@@ -56,7 +56,7 @@ DISPLAY_NAME = "SoMark Skills"
 # Cloudflare in front of somark.ai refuses the default name of urllib (Python-urllib) with 403, error code 1010.
 USER_AGENT = "somark-skills"
 
-SITE_ORIGINS = {"cn": "https://somark.cn", "ai": "https://somark.ai"}
+SITE_ORIGINS = {"cn": "https://somark.cn", "global": "https://somark.ai"}
 DEFAULT_BASE_URL = "https://somark.cn/api/v1"
 OFFICIAL_HOSTS = {
     "somark.cn", "www.somark.cn", "somark.ai", "www.somark.ai", "somark.tech", "www.somark.tech",
@@ -71,7 +71,7 @@ REFRESH_MARGIN = 30
 SESSION_LIFETIME = 30 * 24 * 3600
 SUBMIT_PATHS = {"/parse/async", "/parse/sync"}
 
-OXR_BASE_URLS = {"cn": "https://free-oxr.somark.cn/api/v1", "ai": "https://free-oxr.somark.ai/api/v1"}
+OXR_BASE_URLS = {"cn": "https://free-oxr.somark.cn/api/v1", "global": "https://free-oxr.somark.ai/api/v1"}
 # Tests replace this with a local server. While it is one of the two real addresses, the site picks which.
 OXR_BASE_URL = OXR_BASE_URLS["cn"]
 _ENV_HOLD_NAMES = ("SOMARK_API_KEY", "SOMARK_PRIVATE_API_KEY", "SOMARK_BASE_URL", "SOMARK_API_BASE_URL")
@@ -207,6 +207,10 @@ def _is_loopback(url: str) -> bool:
     return bool(parts) and parts.scheme in {"http", "https"} and parts.hostname in LOOPBACK_HOSTS
 
 
+def _default_region() -> str:
+    return "global" if _language() == "en" else "cn"
+
+
 def _auth_origin(site: str) -> str:
     """SOMARK_AUTH_ORIGIN overrides the site for integration tests: https, or http on loopback only."""
     override = os.environ.get("SOMARK_AUTH_ORIGIN", "").strip()
@@ -221,7 +225,7 @@ def _auth_origin(site: str) -> str:
 def _site_of(origin: str) -> str:
     parts = _split(origin)
     host = parts.hostname or "" if parts else ""
-    return "ai" if host == "somark.ai" or host.endswith(".somark.ai") else "cn"
+    return "global" if host == "somark.ai" or host.endswith(".somark.ai") else "cn"
 
 
 # ---------------------------------------------------------------- HTTP
@@ -413,11 +417,16 @@ def _is_session(value: Any) -> bool:
     )
 
 
+# Independently installed skills share the same session and refresh lock.
+# Keep the existing on-disk and keyring identifiers across skill versions.
+_STORAGE_SITES = {"cn": "cn", "global": "ai"}
+
+
 def _with_store(action: Callable[[Any, str], Any], site: str) -> Any:
     """Every credential-store failure surfaces as AuthError."""
     backend = _open_keyring()
     try:
-        return action(backend, f"{site}:{CLIENT_ID}")
+        return action(backend, f"{_STORAGE_SITES[site]}:{CLIENT_ID}")
     except Exception as exc:
         base = _tr("系统凭据库不可用", "The system credential store is unavailable")
         raise AuthError(f"{base}: {exc}" if str(exc).strip() else base) from None
@@ -426,12 +435,15 @@ def _with_store(action: Callable[[Any, str], Any], site: str) -> Any:
 def _load(site: str) -> dict[str, Any] | None:
     raw = _with_store(lambda backend, user: backend.get_password(SERVICE, user), site)
     session = _json(raw) if raw else None
-    return session if _is_session(session) else None
+    if not _is_session(session) or session["site"] != _STORAGE_SITES[site] or session["client_id"] != CLIENT_ID:
+        return None
+    return {**session, "site": site}
 
 
 def _save(session: dict[str, Any]) -> None:
     # Compact and unescaped: Windows limits one credential to about 1280 characters.
-    raw = json.dumps(session, separators=(",", ":"), ensure_ascii=False)
+    stored = {**session, "site": _STORAGE_SITES[session["site"]]}
+    raw = json.dumps(stored, separators=(",", ":"), ensure_ascii=False)
     _with_store(lambda backend, user: backend.set_password(SERVICE, user, raw), session["site"])
 
 
@@ -446,7 +458,7 @@ def _delete(site: str) -> None:
 def _saved_site() -> str | None:
     sites = _read_state().get("sessions")
     site = sites.get(CLIENT_ID) if isinstance(sites, dict) else None
-    return site if site in SITE_ORIGINS else None
+    return next((region for region, stored in _STORAGE_SITES.items() if stored == site), None)
 
 
 def _set_saved_site(site: str | None) -> None:
@@ -454,7 +466,7 @@ def _set_saved_site(site: str | None) -> None:
     sites = dict(sites) if isinstance(sites, dict) else {}
     sites.pop(CLIENT_ID, None)
     if site:
-        sites[CLIENT_ID] = site
+        sites[CLIENT_ID] = _STORAGE_SITES[site]
     _write_state(sessions=sites)
 
 
@@ -520,10 +532,7 @@ def _active_oxr_url() -> str:
     """The free-tier address. A test may point OXR_BASE_URL at a local server."""
     if OXR_BASE_URL not in OXR_BASE_URLS.values():
         return OXR_BASE_URL
-    site = _saved_site()
-    if site not in OXR_BASE_URLS:
-        site = "ai" if _language() == "en" else "cn"
-    return OXR_BASE_URLS[site]
+    return OXR_BASE_URLS[_saved_site() or _default_region()]
 
 
 def _is_oxr(url: str) -> bool:
@@ -540,8 +549,13 @@ def _private_url_problem(url: str) -> str | None:
     parts = urlsplit(url)
     if parts.hostname in OFFICIAL_HOSTS or parts.hostname in {urlsplit(u).hostname for u in OXR_BASE_URLS.values()} or _is_oxr(url):
         return _tr(
-            f"{url} 是 SoMark 官方地址，不是私有化部署。官网请用 api，免费档请用 oxr",
-            f"{url} is an official SoMark address, not a private deployment. Use api for the official API, oxr for the free tier.",
+            "该地址属于 SoMark 官方服务，无法用于私有化部署。请提供私有化部署地址，或选择以下服务。\n"
+            "  官方 API      python somark_auth.py use api\n"
+            "  OXR 免费服务  python somark_auth.py use oxr",
+            "A SoMark service URL cannot be used for a private deployment. Provide your deployment URL "
+            "or select one of these services.\n"
+            "  Official API  python somark_auth.py use api\n"
+            "  Free OXR      python somark_auth.py use oxr",
         )
     return None
 
@@ -598,13 +612,13 @@ def _check_oxr_upload(path: str | Path) -> None:
     file = Path(path)
     suffix = file.suffix.lower()
     other = _tr(
-        f"要解析它，请登录后用官网：{_login_command()}",
+        f"如需使用 SoMark 官方 API，请运行以下命令登录：{_login_command()}",
         f"To parse it, log in and use the official API: {_login_command()}",
     )
     if suffix not in OXR_SUFFIXES:
         raise UploadRefused(
             _tr(
-                f"免费档不支持 {suffix or '没有扩展名的'} 文件，只支持 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP。{other}",
+                f"OXR 免费服务不支持 {suffix or '没有扩展名的'} 文件，只支持 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP。{other}",
                 f"The free tier does not take {suffix or 'files without an extension'}; only PDF, PNG, JPG, JPEG, BMP, TIF, TIFF and WebP. {other}",
             )
         )
@@ -612,7 +626,7 @@ def _check_oxr_upload(path: str | Path) -> None:
     if size > OXR_MAX_BYTES:
         raise UploadRefused(
             _tr(
-                f"免费档每个文件最大 10 MB，这个文件 {size / 1048576:.2f} MB，没有上传。{other}",
+                f"文件大小为 {size / 1048576:.2f} MB，超过 OXR 免费服务的 10 MB 限制，未上传。{other}",
                 f"The free tier takes files up to 10 MB; this one is {size / 1048576:.2f} MB and was not uploaded. {other}",
             )
         )
@@ -622,14 +636,14 @@ def _check_oxr_upload(path: str | Path) -> None:
     if pages is None:
         raise UploadRefused(
             _tr(
-                f"免费档每个文件最多 20 页，无法确认这个 PDF 的页数，没有上传。{other}",
+                f"OXR 免费服务仅支持 20 页以内的 PDF。无法确认当前文件页数，未上传。{other}",
                 f"The free tier takes up to 20 pages per file, and the page count of this PDF could not be read. It was not uploaded. {other}",
             )
         )
     if pages > OXR_MAX_PAGES:
         raise UploadRefused(
             _tr(
-                f"免费档每个文件最多 20 页，这个 PDF 有 {pages} 页，没有上传。{other}",
+                f"该 PDF 共 {pages} 页，超过 OXR 免费服务的 20 页限制，未上传。{other}",
                 f"The free tier takes up to 20 pages per file; this PDF has {pages}. It was not uploaded. {other}",
             )
         )
@@ -656,7 +670,8 @@ def _locked(site: str) -> Iterator[None]:
     if not _thread_lock.acquire(timeout=LOCK_TIMEOUT):
         raise timed_out()
     try:
-        name = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in f"refresh-{SERVICE}-{site}-{CLIENT_ID}.lock")
+        filename = f"refresh-{SERVICE}-{_STORAGE_SITES[site]}-{CLIENT_ID}.lock"
+        name = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in filename)
         _home().mkdir(parents=True, exist_ok=True)
         with open(_home() / name, "a+b") as handle:
             if os.name == "nt":
@@ -1244,9 +1259,9 @@ def _drop_login() -> None:
 
 def login(region: str | None = None, open_browser: bool = True, device_label: str | None = None) -> None:
     if region is None:
-        region = "ai" if _language() == "en" else "cn"
+        region = _default_region()
         if not os.environ.get("SOMARK_AUTH_ORIGIN"):
-            other = "ai" if region == "cn" else "cn"
+            other = "global" if region == "cn" else "cn"
             print(
                 _tr(
                     f"按本机语言选择站点 {SITE_ORIGINS[region]}。要使用 {SITE_ORIGINS[other]}，请加参数 --region {other}",
@@ -1289,7 +1304,7 @@ def login(region: str | None = None, open_browser: bool = True, device_label: st
 
     print(_tr("已登录", "Logged in"))
     if left != "api":
-        print(_tr(f"已从 {left} 切回官网（api）", f"Switched from {left} back to the official API (api)"))
+        print(_tr(f"已从 {left} 切换至 SoMark 官方 API（api）", f"Switched from {left} back to the official API (api)"))
     print(_tr(f"站点：{site}", f"Site: {site}"))
     print(_tr(f"账号：{session['account_label']}", f"Account: {session['account_label']}"))
     print(
@@ -1394,7 +1409,7 @@ def _tier_lines(tier: str, url: str, source: str) -> tuple[bool, list[str]]:
     where = _tr(f"（来自环境变量 {source}）", f" (from {source})") if source.startswith("SOMARK_") else ""
     if tier == "oxr":
         return True, [
-            _tr("档位：oxr（免费档，无需登录）", "Tier: oxr (free tier, no login)"),
+            _tr("服务模式：oxr（OXR 免费服务，无需登录）", "Tier: oxr (free tier, no login)"),
             _tr(f"地址：{url}{where}", f"Address: {url}{where}"),
             _tr(
                 "限制：每个文件最大 10 MB、最多 20 页；只支持 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP",
@@ -1406,7 +1421,7 @@ def _tier_lines(tier: str, url: str, source: str) -> tuple[bool, list[str]]:
     if not problem and not key and _env("SOMARK_API_KEY"):
         problem = _tr("私有部署请改用 SOMARK_PRIVATE_API_KEY", "Use SOMARK_PRIVATE_API_KEY for private deployments")
     lines = [
-        _tr("档位：private（私有化部署）", "Tier: private (private deployment)"),
+        _tr("服务模式：private（私有化部署）", "Tier: private (private deployment)"),
         problem or _tr(f"地址：{url}{where}", f"Address: {url}{where}"),
         _tr(f"API Key：{_mask(key)}，来自环境变量 SOMARK_PRIVATE_API_KEY", f"API key: {_mask(key)}, from SOMARK_PRIVATE_API_KEY")
         if key
@@ -1518,7 +1533,7 @@ def usage(
 
     connection = connect(base_url)
     if connection.tier == "oxr":
-        raise AuthError(_tr("免费档（oxr）没有用量查询", "The free tier (oxr) has no usage query."))
+        raise AuthError(_tr("当前服务模式（oxr）不支持用量查询。", "The free tier (oxr) has no usage query."))
     try:
         payload = _json(connection.request("/usage", build_body, AUTH_TIMEOUT))
     except urllib.error.HTTPError as exc:
@@ -1585,7 +1600,7 @@ def use(mode: str | None = None, url: str | None = None) -> None:
         if not target:
             raise AuthError(
                 _tr(
-                    "请提供私有化部署地址：use private --url https://你的地址/api/v1",
+                    "请提供私有化部署地址，例如 python somark_auth.py use private --url https://your-host/api/v1",
                     "Give the private deployment address: use private --url https://your-host/api/v1.",
                 )
             )
@@ -1595,19 +1610,21 @@ def use(mode: str | None = None, url: str | None = None) -> None:
         if _tier_of(target) != "private":
             raise AuthError(
                 _tr(
-                    f"{target} 是官网或登录用的地址，不是私有化部署。官网请用 api",
-                    f"{target} is the address of the official API or of the login, not a private deployment. Use api.",
+                    "该地址已用于登录或访问 SoMark 官方 API。请提供独立的私有化部署地址，"
+                    "或运行以下命令使用官方 API。\n  python somark_auth.py use api",
+                    "This URL is used for sign-in or the official SoMark API. Provide a separate private deployment URL "
+                    "or run the following command to use the official API.\n  python somark_auth.py use api",
                 )
             )
     if mode == current and (mode != "private" or target == configured):
         if mode == "api" and _choose()[0] == "none":
             raise LoginRequired(
                 _tr(
-                    f"官网需要登录。请运行下面的命令：\n  {_login_command()}\n或{_API_KEY_ZH}",
+                    f"使用 SoMark 官方 API 需要登录或配置 API Key。请运行下面的命令：\n  {_login_command()}\n或{_API_KEY_ZH}",
                     f"The official API needs a login. Run this command:\n  {_login_command()}\n{_API_KEY_EN}",
                 )
             )
-        print(_tr(f"已经在用 {mode}", f"Already using {mode}"))
+        print(_tr(f"当前服务模式为 {mode}", f"Already using {mode}"))
         print(f"active_mode={mode}")
         return
 
@@ -1619,7 +1636,7 @@ def use(mode: str | None = None, url: str | None = None) -> None:
         _warn_held_env()
         raise LoginRequired(
             _tr(
-                f"已切换到官网，之前的登录已清除。请重新登录：\n  {_login_command()}",
+                f"已切换至 SoMark 官方 API，原登录信息已清除。请重新登录：\n  {_login_command()}",
                 f"Switched to the official API and cleared the previous login. Log in again:\n  {_login_command()}",
             )
         )
@@ -1638,7 +1655,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="somark_auth.py", description="SoMark login for skills")
     commands = parser.add_subparsers(dest="command", required=True)
     login_parser = commands.add_parser("login", help="authorize this machine in the browser")
-    login_parser.add_argument("--region", choices=["cn", "ai"], help="cn: somark.cn, ai: somark.ai. Default: by language")
+    login_parser.add_argument(
+        "--region", choices=tuple(SITE_ORIGINS), help="cn: somark.cn, global: somark.ai. Default: by language"
+    )
     login_parser.add_argument("--no-open", action="store_true", help="only print the link")
     login_parser.add_argument("--device-label", help="name shown in the authorization list. Default: this machine's name")
     status_parser = commands.add_parser("status", help="show which credential is used; exit code 1 when there is none")
