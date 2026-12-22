@@ -99,6 +99,8 @@ python somark_auth.py login --region ai   # 中国大陆以外（somark.ai）
 
 **没有浏览器或系统凭据库的环境**（容器、CI）：在 [somark.cn](https://somark.cn) 或 [somark.ai](https://somark.ai) 创建 API Key，在终端或 Agent 设置中配置环境变量 `SOMARK_API_KEY`。登录和 API Key 同时存在时，使用后配置的那一个。
 
+**私有部署**请先用 `python somark_auth.py use private --url https://your-host/api/v1` 或 `SOMARK_BASE_URL` 配置可信的 HTTPS 地址。`--base-url` 不能临时指定其他私有服务。切换后请把私有服务的密钥改配到 `SOMARK_PRIVATE_API_KEY`，仅官方服务使用 `SOMARK_API_KEY`。私有服务免密时请取消这两个密钥变量。仅本机回环地址支持 HTTP。解析请求不跟随重定向，单次响应上限为 128 MiB。
+
 **免费额度：** SoMark 提供免费解析额度：
 - 中国大陆：前往 [购买页面](https://somark.cn/workbench/purchase)
 - 中国大陆以外：前往 [购买页面](https://somark.ai/studio/purchase)

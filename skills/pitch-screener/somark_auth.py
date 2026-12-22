@@ -6,23 +6,19 @@
     python somark_auth.py usage [--project-id ID] [--start-date D] [--end-date D] [--output text|json]
     python somark_auth.py use [api|oxr|private] [--url URL]
 
-One address and one key, like the SoMark CLI's base_url and api_key:
-- The address is SOMARK_BASE_URL, else the one chosen with `use`, else the official API. `use` keeps only
-  one: choosing another replaces it, and `use api`, logging in and logging out remove it.
-- The key is SOMARK_API_KEY. It is never written to a file.
-The address decides the tier, like `somark use` in the SoMark CLI:
-- api (default): the official API, with the login or SOMARK_API_KEY.
-- oxr: the free tier at free-oxr.somark.cn or free-oxr.somark.ai. No login and no key; at most 10 MB and 20
-  pages per file.
-- private: any other address, a private deployment. SOMARK_API_KEY goes there when it is set; the login never does.
-Switching tiers, or logging in to the other site, ends the login, and the values then in SOMARK_API_KEY and
-SOMARK_BASE_URL stop counting until they are changed: nothing set up for one tier is carried to another.
+The active address comes from SOMARK_BASE_URL, then `use`, then the official API.
+- api: login or SOMARK_API_KEY for the official HTTPS API.
+- oxr: free-oxr.somark.cn or free-oxr.somark.ai, with no credential.
+- private: a preconfigured deployment with optional SOMARK_PRIVATE_API_KEY.
+  Set its address with `use private --url` or SOMARK_BASE_URL. A per-run
+  --base-url cannot introduce or change a private destination.
+Switching tiers retires the previous login and freezes existing environment values.
 
-Security rules, the same as in the SoMark CLI:
+Security rules:
 - Tokens live only in the system credential store (package `keyring`), never in a file, a log or an
   argument. Without a credential store the login fails; nothing falls back to plaintext.
 - The device code stays in the memory of the login process.
-- A request carries one credential: the login's token or the API key in SOMARK_API_KEY. When both
+- A request carries one credential: the login's token or the key for the active tier. When both
   are there, the one configured later is used.
 - The token goes only to the API address the login returned. Redirects are not followed.
 
@@ -68,6 +64,8 @@ OFFICIAL_HOSTS = {
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 AUTH_TIMEOUT = 30.0
+MAX_RESPONSE_BYTES = 128 * 1024 * 1024
+MAX_AUTH_BYTES = 1024 * 1024
 LOCK_TIMEOUT = 60.0
 REFRESH_MARGIN = 30
 SESSION_LIFETIME = 30 * 24 * 3600
@@ -76,7 +74,7 @@ SUBMIT_PATHS = {"/parse/async", "/parse/sync"}
 OXR_BASE_URLS = {"cn": "https://free-oxr.somark.cn/api/v1", "ai": "https://free-oxr.somark.ai/api/v1"}
 # Tests replace this with a local server. While it is one of the two real addresses, the site picks which.
 OXR_BASE_URL = OXR_BASE_URLS["cn"]
-_ENV_HOLD_NAMES = ("SOMARK_API_KEY", "SOMARK_BASE_URL", "SOMARK_API_BASE_URL")
+_ENV_HOLD_NAMES = ("SOMARK_API_KEY", "SOMARK_PRIVATE_API_KEY", "SOMARK_BASE_URL", "SOMARK_API_BASE_URL")
 # Fields of the state file from before the single address. They are ignored, and removed by the next switch.
 _LEGACY_STATE_KEYS = ("mode", "privateBaseUrl")
 OXR_MAX_BYTES = 10 * 1024 * 1024
@@ -168,13 +166,27 @@ def _expired_message() -> str:
 # ---------------------------------------------------------------- addresses
 
 def _split(url: str) -> SplitResult | None:
+    if re.search(r"[\x00-\x20\x7f\\]", url):
+        return None
     try:
-        parts = urlsplit(url.strip())
+        parts = urlsplit(url)
         parts.port  # raises ValueError when it is not a port number
     except ValueError:
         return None
     # A URL with credentials has no place here and makes its host hard to read.
-    return parts if parts.hostname and "@" not in parts.netloc else None
+    if not parts.hostname or "@" in parts.netloc or "%" in parts.netloc or parts.port == 0:
+        return None
+    return parts
+
+
+def _validate_base_url(url: str) -> None:
+    parts = _split(url)
+    if (not parts or "?" in url or "#" in url
+            or not (parts.scheme == "https" or _is_loopback(url))):
+        raise AuthError(_tr(
+            "API 地址须使用 HTTPS，不能包含凭据、查询参数或片段。仅本机回环地址可用 HTTP。",
+            "Use an HTTPS API URL without credentials, query or fragment. HTTP is for loopback only.",
+        ))
 
 
 def _same_origin(left: str, right: str) -> bool:
@@ -222,6 +234,31 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _strict = urllib.request.build_opener(_NoRedirect)
 
 
+def _check_size(size: int, limit: int) -> None:
+    if size > limit:
+        raise AuthError(_tr(f"SoMark 响应超过 {limit} 字节限制", f"SoMark response exceeds {limit} bytes"))
+
+
+def _read_limited(response: Any, limit: int) -> bytes:
+    data = response.read(limit + 1)
+    _check_size(len(data), limit)
+    return data
+
+
+async def _response_text(response: Any) -> str:
+    # Count the decoded stream too: Content-Length may be absent or refer to compressed bytes.
+    if response.content_length is not None:
+        _check_size(response.content_length, MAX_RESPONSE_BYTES)
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        _check_size(len(data) + len(chunk), MAX_RESPONSE_BYTES)
+        data.extend(chunk)
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise AuthError(_tr("SoMark 响应不是 UTF-8", "Invalid UTF-8 response from SoMark")) from None
+
+
 def _post_json(url: str, body: dict[str, str]) -> tuple[int, Any, int]:
     """(status, payload, Retry-After) from the authorization service. Status 0: no answer."""
     request = urllib.request.Request(
@@ -232,10 +269,10 @@ def _post_json(url: str, body: dict[str, str]) -> tuple[int, Any, int]:
     )
     try:
         with _strict.open(request, timeout=AUTH_TIMEOUT) as response:
-            return response.status, _json(response.read()), 0
+            return response.status, _json(_read_limited(response, MAX_AUTH_BYTES)), 0
     except urllib.error.HTTPError as exc:
         wait = exc.headers.get("Retry-After") or ""
-        return exc.code, _json(exc.read()), int(wait) if wait.isdigit() else 0
+        return exc.code, _json(_read_limited(exc, MAX_AUTH_BYTES)), int(wait) if wait.isdigit() else 0
     except OSError:
         return 0, {}, 0
 
@@ -464,16 +501,6 @@ def _mode() -> str:
     return _tier_of(_configured_base_url()[0])
 
 
-def _key_follows(configured: str, given: str) -> bool:
-    """Whether SOMARK_API_KEY goes to an address given to connect(), as in the SoMark CLI: it does, unless it was
-    set up with an address somewhere else."""
-    if not configured:
-        return True
-    if _tier_of(configured) == "api" and _tier_of(given) == "api":
-        return True
-    return _same_origin(configured, given)
-
-
 def _held_env_names() -> list[str]:
     return [name for name in _ENV_HOLD_NAMES if os.environ.get(name, "").strip() and not _env(name)]
 
@@ -506,13 +533,12 @@ def _is_oxr(url: str) -> bool:
 
 def _private_url_problem(url: str) -> str | None:
     """Why this address cannot be a private deployment. None when it can."""
-    parts = _split(url)
-    if not parts or parts.scheme not in {"http", "https"}:
-        return _tr(
-            f"私有化部署地址必须以 http:// 或 https:// 开头：{url}",
-            f"A private deployment address must start with http:// or https://: {url}",
-        )
-    if parts.hostname in OFFICIAL_HOSTS or _is_oxr(url):
+    try:
+        _validate_base_url(url)
+    except AuthError as exc:
+        return str(exc)
+    parts = urlsplit(url)
+    if parts.hostname in OFFICIAL_HOSTS or parts.hostname in {urlsplit(u).hostname for u in OXR_BASE_URLS.values()} or _is_oxr(url):
         return _tr(
             f"{url} 是 SoMark 官方地址，不是私有化部署。官网请用 api，免费档请用 oxr",
             f"{url} is an official SoMark address, not a private deployment. Use api for the official API, oxr for the free tier.",
@@ -774,40 +800,40 @@ def _choose(key: str | None = None) -> tuple[str, dict[str, Any] | None, str, fl
 
 
 def connect(base_url: str | None = None, api_key: str | None = None) -> "Connection":
-    """Choose the address and the credential for this run. Notices go to stderr.
-
-    The address is the one given here, else SOMARK_BASE_URL, else the one chosen with `use`, else the official
-    API. It decides the tier: a free-tier address is oxr, an official one (or the login's) is api, any other is a
-    private deployment. The key is the one given here, else SOMARK_API_KEY; the free tier gets none. An address
-    given here gets SOMARK_API_KEY unless the key is set up with an address somewhere else, as in the SoMark CLI.
-    The login goes only to its own address.
-    Raises LoginRequired when the official API has no credential.
-    """
+    """Resolve the upload destination before choosing credentials. Never trust a per-file private URL."""
     configured, _ = _configured_base_url()
-    given = (base_url or "").strip().rstrip("/")
-    target = given or configured
-    explicit_key = (api_key or "").strip()
-    environment_key = _env("SOMARK_API_KEY")
-    follows = not given or _key_follows(configured, given)
-    key = explicit_key or (environment_key if follows else "")
-    if environment_key and not explicit_key and not follows:
-        _print_error(
-            _tr(
-                f"SOMARK_API_KEY 是和地址 {configured} 一起配置的，这次请求（{given}）不会带上它",
-                f"SOMARK_API_KEY is set up with {configured}; this request ({given}) will not carry it.",
-            )
-        )
+    target = (base_url or "").strip().rstrip("/") or configured
+    if target:
+        _validate_base_url(target)
     tier = _tier_of(target)
     if tier == "oxr":
         return Connection(target, tier="oxr")
+    explicit_key = (api_key or "").strip()
     if tier == "private":
         problem = _private_url_problem(target)
         if problem:
             raise AuthError(problem)
+        if target != configured:
+            raise AuthError(_tr(
+                "请先核对并配置私有部署地址（use private --url 或 SOMARK_BASE_URL），不能用 --base-url 临时切换。",
+                "Configure the trusted private URL with use private --url or SOMARK_BASE_URL first.",
+            ))
+        key = _env("SOMARK_PRIVATE_API_KEY")
+        if explicit_key or (not key and _env("SOMARK_API_KEY")):
+            raise AuthError(_tr(
+                "私有部署不使用官方 Key。请改设 SOMARK_PRIVATE_API_KEY，无需密钥时请取消 SOMARK_API_KEY。",
+                "Use SOMARK_PRIVATE_API_KEY for private deployments. For keyless access unset SOMARK_API_KEY.",
+            ))
         return Connection(target, api_key=key or None, tier="private")
-    if explicit_key:
-        return Connection(target or DEFAULT_BASE_URL, api_key=explicit_key)
 
+    # Integration and login origins may use their own session, never the official environment key.
+    if explicit_key:
+        if target and not (_is_official(target) or _is_loopback(target)):
+            raise AuthError(_tr("此地址不接受官方 API Key", "Not an official API key destination"))
+        return Connection(target or DEFAULT_BASE_URL, api_key=explicit_key)
+    key = _env("SOMARK_API_KEY") if not target or _is_official(target) else ""
+    if configured and not _is_official(configured):
+        key = ""
     use, session, key, _ = _choose(key)
     notice = ""
     if use == "session" and session and target and not _same_origin(target, session["base_url"]):
@@ -884,6 +910,7 @@ class Connection:
         session: dict[str, Any] | None = None,
         tier: str = "api",
     ):
+        _validate_base_url(base_url)
         self.base_url = base_url
         self.tier = tier
         self._api_key = api_key
@@ -914,9 +941,9 @@ class Connection:
                 self.base_url + path,
                 data=form,
                 headers={**headers, **self._authorization(token)},
-                allow_redirects=token is None,
+                allow_redirects=False,
             ) as response:
-                status, body = response.status, await response.text()
+                status, body = response.status, await _response_text(response)
             if self._renew(status, body, token, renewed):
                 renewed = True
                 continue
@@ -957,11 +984,11 @@ class Connection:
                 method="POST",
             )
             try:
-                opener = _strict.open if token else urllib.request.urlopen
-                with opener(request, timeout=timeout) as response:
-                    return response.read()
+                with _strict.open(request, timeout=timeout) as response:
+                    return _read_limited(response, MAX_RESPONSE_BYTES)
             except urllib.error.HTTPError as exc:
-                answer = exc.read()
+                with exc:
+                    answer = _read_limited(exc, MAX_AUTH_BYTES)
                 if self._renew(exc.code, answer, token, renewed):
                     renewed = True
                     continue
@@ -1030,7 +1057,7 @@ def _failure(status: int, body: str) -> Exception:
     hint = _hint(_json(body))
     if hint:
         return AuthError(hint)
-    message = _tr(f"SoMark 请求失败 [{status}]: {body}", f"SoMark request failed [{status}]: {body}")
+    message = _tr(f"SoMark 请求失败 [{status}]", f"SoMark request failed [{status}]")
     return TemporaryError(message) if status == 429 or status >= 500 else RuntimeError(message)
 
 
@@ -1375,11 +1402,13 @@ def _tier_lines(tier: str, url: str, source: str) -> tuple[bool, list[str]]:
             ),
         ]
     problem = _private_url_problem(url)
-    key = _env("SOMARK_API_KEY")
+    key = _env("SOMARK_PRIVATE_API_KEY")
+    if not problem and not key and _env("SOMARK_API_KEY"):
+        problem = _tr("私有部署请改用 SOMARK_PRIVATE_API_KEY", "Use SOMARK_PRIVATE_API_KEY for private deployments")
     lines = [
         _tr("档位：private（私有化部署）", "Tier: private (private deployment)"),
         problem or _tr(f"地址：{url}{where}", f"Address: {url}{where}"),
-        _tr(f"API Key：{_mask(key)}，来自环境变量 SOMARK_API_KEY", f"API key: {_mask(key)}, from SOMARK_API_KEY")
+        _tr(f"API Key：{_mask(key)}，来自环境变量 SOMARK_PRIVATE_API_KEY", f"API key: {_mask(key)}, from SOMARK_PRIVATE_API_KEY")
         if key
         else _tr("API Key：未设置（不带 Key 请求）", "API key: none (requests carry no key)"),
     ]
@@ -1392,7 +1421,7 @@ def status(output: str = "text") -> bool:
     mode = _tier_of(url)
     if mode != "api":
         ready, lines = _tier_lines(mode, url, source)
-        key = _env("SOMARK_API_KEY") if mode == "private" else ""
+        key = _env("SOMARK_PRIVATE_API_KEY") if mode == "private" else ""
         if output == "json":
             print(
                 json.dumps(
@@ -1539,8 +1568,8 @@ def usage(
 def use(mode: str | None = None, url: str | None = None) -> None:
     """Choose the tier, like `somark use`. Without a tier, show the current one.
 
-    Switching keeps one address: the old address and the login are dropped, and the values in SOMARK_API_KEY and
-    SOMARK_BASE_URL stop counting until they are changed. Nothing is dropped when the new address is refused.
+    Switching keeps one address: the old address and the login are dropped, and existing credential and address
+    environment values stop counting until they are changed. Nothing is dropped when the new address is refused.
     """
     configured, _ = _configured_base_url()
     current = _tier_of(configured)

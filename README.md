@@ -99,6 +99,8 @@ python somark_auth.py login --region ai   # outside mainland China (somark.ai)
 
 **Without a browser or a credential store**, such as in containers and CI, create an API key at [somark.cn](https://somark.cn) or [somark.ai](https://somark.ai) and set it as the environment variable `SOMARK_API_KEY`, in your terminal or in your agent's settings. When a login and a key are both present, the one configured later is used.
 
+**Private deployments.** Set the trusted HTTPS endpoint with `python somark_auth.py use private --url https://your-host/api/v1` or `SOMARK_BASE_URL` before parsing. A one-off `--base-url` cannot select a new private server. Set the deployment's key in `SOMARK_PRIVATE_API_KEY` after switching. If the server requires no key, leave both key variables unset. Keep `SOMARK_API_KEY` for the official API only. HTTP is limited to loopback for development. Requests do not follow redirects. The maximum parsing response size is 128 MiB.
+
 **Free quota:** SoMark offers a free tier:
 - Mainland China (中国大陆): Visit the [purchase page](https://somark.cn/workbench/purchase)
 - Outside mainland China: Visit the [purchase page](https://somark.ai/studio/purchase)
