@@ -1,14 +1,15 @@
 """Offline security and graceful-degradation checks for pdf-online image imports."""
 
 from base64 import b64decode
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import socket
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 PDF_ONLINE = Path(__file__).resolve().parents[1] / "skills" / "pdf-online"
 sys.path.insert(0, str(PDF_ONLINE / "platforms" / "feishu" / "scripts"))
@@ -127,16 +128,58 @@ class FeishuImageSecurity(unittest.TestCase):
                 patch.object(sheets, "run_lark", side_effect=[RuntimeError(), {}]) as lark, \
                 redirect_stderr(errors):
             download.side_effect = [ValueError(URL), self.directory / "a.png"]
-            count = sheets.apply_embedded_images(
+            report = sheets.apply_embedded_images(
                 "lark-cli", manifest, locator=[], cwd=self.directory,
-                max_retries=0, retry_delay=0, inter_image_delay=0,
+                max_retries=0, retry_delay=0, inter_image_delay=0, assets={},
             )
-        self.assertEqual(count, 1)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["embedded_image_count"], 1)
+        self.assertEqual(report["failed_image_count"], 2)
+        self.assertEqual(report["image_failures"], [
+            {"sheet_name": "table", "cell": "A1", "reason": "image_unavailable"},
+            {"sheet_name": "table", "cell": "B1", "reason": "upload_failed"},
+        ])
+        self.assertNotIn("signature", json.dumps(report))
         self.assertEqual(download.call_count, 2)
         self.assertEqual(lark.call_count, 2)
         self.assertNotIn("signature", errors.getvalue())
         arguments = lark.call_args.args[1]
         self.assertEqual(arguments[arguments.index("--image") + 1], "a.png")
+
+    def test_sheet_missing_local_assets_block_before_any_network_operation(self):
+        folder = self.directory / "photos"
+        folder.mkdir()
+        item = {"cell": "C2", "local_path": "/untrusted/a.png", "urls": [URL]}
+        manifest = {"tables": [{"sheet_name": "表格", "images": [item]}]}
+        sheets.write_json(self.directory / "manifest.json", manifest)
+        sheets.write_json(self.directory / "sheets_payload.json", {"sheets": [{"name": "表格"}]})
+        sheets.write_json(self.directory / "styles_payload.json", {"styles": [{"name": "表格"}]})
+        argv = ["apply", str(self.directory), "--spreadsheet-token", "mock"]
+        for options in ([], ["--asset-dir", str(folder)], ["--asset-dir", str(folder / "missing")]):
+            output = StringIO()
+            with self.subTest(options=options), patch.object(sys, "argv", argv + options), \
+                    patch.object(sheets, "find_lark_cli") as cli, \
+                    patch.object(sheets, "download_remote_image") as download, redirect_stdout(output):
+                self.assertEqual(sheets.main(), 2)
+                cli.assert_not_called()
+                download.assert_not_called()
+                report = json.loads(output.getvalue())
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["status"], "blocked")
+                self.assertIn("--asset-dir", report["error"])
+                self.assertEqual(report["image_failures"][0]["cell"], "C2")
+                self.assertNotIn("signature", output.getvalue())
+
+    def test_sheet_broken_local_image_never_triggers_download(self):
+        item = {"local_path": "/untrusted/a.png", "urls": [URL]}
+        image = self.directory / "a.png"
+        image.write_text("bad image")
+        assets = sheets.build_asset_index(self.directory)
+        with patch.object(sheets, "download_remote_image") as download:
+            for index in (assets, {}):
+                self.assertIsNone(sheets.resolve_image_path(item, self.directory, {}, index))
+            download.assert_not_called()
 
     def test_document_upload_uses_relative_path_inside_staging_directory(self):
         spec = {"block_id": "cell", "insert_table_image": {"source_url": URL}}
@@ -162,3 +205,57 @@ class FeishuImageSecurity(unittest.TestCase):
                 patch.object(docs, "download_remote_image", side_effect=fetch):
             self.assertEqual(docs._apply_table_image("doc", "user", spec)["image_block_id"], "image")
             self.assertEqual(lark.call_count, 3)
+
+    @patch("secure_images._PublicHTTPSConnection")
+    def test_oxr_only_redirects_once_to_its_matching_object(self, factory):
+        task, name = "a" * 32, "b" * 64 + ".png"
+        source = f"https://free-oxr.somark.cn/api/v1/files/{task}/{name}"
+        bucket = secure_images._OXR_STORAGE
+        destination = f"https://{bucket}/oxr-free/v1/{task}/assets/{name}?sig=private"
+        first, last = MagicMock(), MagicMock()
+        redirect = first.getresponse.return_value.__enter__.return_value
+        redirect.status = 307
+        response = last.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.getheader.side_effect = {"Content-Type": "image/png"}.get
+        response.read.return_value = PNG
+        redirect.getheader.return_value = destination
+        factory.side_effect = [first, last]
+        path = secure_images.download_remote_image(source, self.directory)
+        self.assertEqual(path.read_bytes(), PNG)
+        self.assertEqual(factory.call_count, 2)
+        self.assertTrue(first.oxr_file and last.oxr_file)
+        self.assertEqual(last.request.call_args.args, ("GET", destination.split(bucket)[1]))
+        self.assertEqual(set(last.request.call_args.kwargs["headers"]), {"User-Agent"})
+
+        for invalid in (destination.replace(bucket, "cdn.example.org"), destination.replace(task, "c" * 32),
+                        destination.replace("https:", "http:"), destination.replace(name, "other.png"),
+                        destination.replace(bucket, "localhost"), destination.replace(bucket, "user@" + bucket)):
+            factory.side_effect = [first]
+            redirect.getheader.return_value = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError) as err:
+                secure_images.download_remote_image(source, self.directory)
+            self.assertNotIn("private", str(err.exception))
+
+        redirect.getheader.return_value = destination
+        response.status = 307
+        factory.side_effect = [first, last]
+        with self.assertRaises(ValueError):
+            secure_images.download_remote_image(source, self.directory)
+        for url in (URL, source + "?query=1", source.replace(task, "unrecognized")):
+            factory.side_effect = [first]
+            with self.assertRaises(ValueError):
+                secure_images.download_remote_image(url, self.directory)
+            self.assertFalse(first.oxr_file)
+
+    def test_proxy_range_is_not_allowed_for_arbitrary_downloads(self):
+        with patch("socket.getaddrinfo") as lookup, patch("socket.socket") as sock:
+            for url, addr in (
+                (URL, "198.18.0.1"),
+                ("https://free-oxr.somark.cn/other", "198.18.0.1"),
+                ("https://free-oxr.somark.cn/api/v1/files/" + "a"*32 + "/" + "b"*64 + ".png", "10.0.0.1"),
+            ):
+                lookup.return_value = [(*PUBLIC[:4], (addr, 443))]
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    secure_images.download_remote_image(url, self.directory)
+            sock.assert_not_called()

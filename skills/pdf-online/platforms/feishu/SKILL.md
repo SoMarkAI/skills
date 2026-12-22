@@ -23,8 +23,10 @@ Use the ID returned by creation for later writes to the new resource.
 Feishu Drive may fetch embedded image links on its own servers. Before
 import, check that sharing those links and loading the images are within
 the user's request. For local fallback downloads, use only the adapter's
-image helpers. They require direct public HTTPS on port 443 without URL
-credentials or redirects, check image signatures and limit downloads to
+image helpers. They require public HTTPS on port 443 without URL
+credentials. Only the official free OXR file endpoint may redirect once
+to the matching object in its designated storage bucket. The helpers
+check image signatures and limit downloads to
 20 MiB per document image and 50 MiB per Sheets image. Report rejected
 images individually. Never retry with a separate downloader.
 
@@ -269,9 +271,12 @@ python <skill-dir>\scripts\create_sheets_preview.py `
    the preview until all work is complete.
 6. After sending the URL, apply the prepared styles, row and column sizes,
    merged cells, and table images. The enhancer first reuses a matched local
-   file if explicitly available. Otherwise it downloads the validated HTTPS
-   URL for that exact JSON table cell, caches the image and calls the native
-   cell-image API. This mode never rewrites worksheet values:
+   file from the explicitly provided directory. If the preparation step used
+   local assets, append the same `--asset-dir <directory>` to every enhancement
+   command, including retries. Missing local matches block the operation before
+   any writes. Never fetch a replacement for a local asset. Only remote images
+   use the validated HTTPS URL from their exact JSON table cell. This mode never
+   rewrites worksheet values:
 
 ```powershell
 python <skill-dir>\scripts\apply_sheets_payload.py `
@@ -284,8 +289,11 @@ python <skill-dir>\scripts\apply_sheets_payload.py `
    and uploads images separately with `+cells-set-image`. One image download or
    upload failure must not stop the other images or invalidate the usable
    content-only workbook; preserve the URL text and report a local degradation.
-   If it is interrupted,
-   rerun the same `--enhance-only` command. Add `--reset-merges` only when a
+   Check the final JSON even on exit code 2. A `blocked` status requires
+   correcting the local asset directory and retrying the same command.
+   For `partial`, report `failed_image_count` and each sheet and cell in
+   `image_failures`. Keep the workbook and avoid repeating successful writes.
+   If interrupted, rerun the same `--enhance-only` command. Add `--reset-merges` only when a
    previous enhancement partially applied merge ranges:
 
 ```powershell

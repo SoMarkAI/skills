@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from html import unescape
 from html.parser import HTMLParser
+import ipaddress
 import json
 import math
 import os
@@ -1324,9 +1325,55 @@ def _extract_table_rich_text_specs(
     return tuple(specs), dict(sorted(totals.items()))
 
 
-def _validate_document_image_urls(markdown: str) -> None:
-    for match in _IMAGE_RE.finditer(markdown):
-        image_target(match.group("url"))
+def _approved_image_url(url: str) -> bool:
+    """DingTalk fetches these itself. Planning must never make DNS or HTTP requests."""
+    try:
+        host, _ = image_target(url)
+    except ValueError:
+        return False
+    host = host.rstrip(".")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." in host and not host.endswith((".localhost", ".local")) and not host.replace(".", "").isdigit()
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+class _ImageTag(HTMLParser):
+    """Inspect an individual HTML image without reserializing approved markup."""
+
+    approved = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        sources = [value or "" for name, value in attrs if name == "src"]
+        self.approved = (
+            len(sources) == 1 and _approved_image_url(sources[0])
+            and not any(name == "srcset" for name, _ in attrs)
+        )
+
+
+_HTML_IMAGE_RE = re.compile(r"""<img\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.IGNORECASE)
+_OMITTED_IMAGE = "【图片未导入】"
+
+
+def _filter_document_images(markdown: str) -> tuple[str, int]:
+    """Keep ordinary text and valid images if individual image transfers are refused."""
+    omitted = 0
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal omitted
+        if match.re is _IMAGE_RE:
+            approved = _approved_image_url(unescape(match.group("url")))
+        else:
+            tag = _ImageTag()
+            tag.feed(match.group())
+            approved = tag.approved
+        if approved:
+            return match.group()
+        omitted += 1
+        return _OMITTED_IMAGE
+
+    return _IMAGE_RE.sub(replace, _HTML_IMAGE_RE.sub(replace, markdown)), omitted
 
 
 def _augment_images(
@@ -1334,8 +1381,9 @@ def _augment_images(
     blocks: Sequence[Mapping[str, Any]],
     degradations: list[dict[str, Any]],
     warnings: list[str],
-) -> tuple[str, list[dict[str, Any]], int]:
+) -> tuple[str, list[dict[str, Any]], int, int]:
     plans: list[dict[str, Any]] = []
+    placeholders = 0
     visible_descriptions = 0
     for block_index, block in enumerate(blocks):
         block_type = str(block.get("type") or "")
@@ -1355,10 +1403,12 @@ def _augment_images(
             "chemical_structure": "化学式说明",
             "chemical_equation": "化学式说明",
         }[block_type]
+        approved = _approved_image_url(url)
         plan = {
             "source_block_index": block_index,
             "source_type": block_type,
-            "source_url": url,
+            # Only the operational draft needs signed image paths and query strings.
+            "source_url": f"https://{image_target(url)[0]}" if approved else "",
             "description": description,
             "representation": (
                 "image_plus_adjacent_editable_paragraph"
@@ -1379,6 +1429,16 @@ def _augment_images(
                 )
             continue
         match = _find_image_match(markdown, url)
+        if not approved:
+            plan["representation"] = "image_placeholder"
+            if match is None:
+                # Never interpolate untrusted JSON-only URLs into Markdown.
+                placeholders += 1
+                markdown = markdown.rstrip() + f"\n\n{_OMITTED_IMAGE}\n"
+                if description:
+                    markdown += f"\n> [{label}] {description}\n"
+                    visible_descriptions += 1
+                continue
         if match is None:
             image_markdown = f"![{description}]({url})"
             markdown = markdown.rstrip() + f"\n\n{image_markdown}\n"
@@ -1399,7 +1459,7 @@ def _augment_images(
                 assert match is not None
                 markdown = markdown[: match.end()] + f"\n\n{marker}" + markdown[match.end() :]
             visible_descriptions += 1
-    return markdown, plans, visible_descriptions
+    return markdown, plans, visible_descriptions, placeholders
 
 
 def _associate_captions(
@@ -1659,12 +1719,17 @@ def _convert(
     original_characters = len(markdown)
     markdown, conflicting_header_rowspans_removed = _sanitize_conflicting_table_headers(markdown)
     markdown, chemistry_stats = _transform_chemistry(markdown)
-    table_rich_text_specs, table_rich_text_features = _extract_table_rich_text_specs(markdown)
+    # Native JSONML table repairs are built separately from the published Markdown.
+    # Apply the same policy to both so a later repair cannot restore a refused URL.
+    safe_table_source, _ = _filter_document_images(markdown)
+    table_rich_text_specs, table_rich_text_features = _extract_table_rich_text_specs(safe_table_source)
     detected_table_superscripts = int(table_rich_text_features.get("citation_superscript", 0))
     markdown, table_images_isolated = _isolate_table_image_paragraphs(markdown)
     markdown, bare_superscripts_wrapped = _transform_bare_superscripts(markdown)
     markdown, recovered_code, isolated_images = _transform_code(markdown, blocks, degradations, warnings)
-    markdown, image_plans, visible_descriptions = _augment_images(markdown, blocks, degradations, warnings)
+    markdown, image_plans, visible_descriptions, placeholders = _augment_images(
+        markdown, blocks, degradations, warnings
+    )
     markdown, caption_relations = _associate_captions(markdown, blocks, degradations, warnings)
     markdown, adjacency, semantic_stats = _transform_semantic_text(markdown, pages, degradations, warnings)
 
@@ -1708,7 +1773,12 @@ def _convert(
             )
         )
 
-    _validate_document_image_urls(markdown)
+    markdown, omitted = _filter_document_images(markdown)
+    omitted += placeholders
+    if omitted:
+        message = f"Skipped {omitted} unapproved image reference(s); retained placeholders in the document"
+        warnings.append(message)
+        degradations.append(_degradation("adapter", "image_url_refused", message, count=omitted))
     markdown = re.sub(r"\n{4,}", "\n\n\n", markdown).strip()
     summary = {
         "source_input_characters": original_characters,

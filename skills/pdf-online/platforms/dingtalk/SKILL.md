@@ -41,8 +41,8 @@ The document, spreadsheet, and AI Table implementations are flat modules under
 ## Decide SoMark outputs before parsing
 
 - For raw input without an explicit pair, request Markdown + JSON once with `element_formats.image=url`. Do not modify `somark-document-parser`, request ZIP, or make a second parse for image assets.
-- `document`: preserve the public HTTPS image URLs because DingTalk documents accept them directly.
-- `sheet`: build the workbook from JSON first. After the preview event, download only image URLs found in exact JSON table cells and upload them through the native cell-image API. Reuse an explicitly supplied local asset directory when available, but never require one.
+- `document`: preserve approved public HTTPS images on port 443. Replace rejected Markdown and HTML images with placeholders, report the number skipped, and continue with the rest of the document. Never retry a rejected image through another tool.
+- `sheet`: build the workbook from JSON first. After the preview event, download only image URLs found in exact JSON table cells and upload them through the native cell-image API. Allow one redirect only for the official free OXR endpoint to the matching object in its designated storage bucket. Reuse an explicitly supplied local asset directory when available, but never require one.
 - `aitable`: the current mapping has no attachment field consumer, so keep URL/text data only. Add adapter-local downloading later if attachment mapping is implemented.
 - Keep `keep_header_footer=false` for every parse. The document adapter also omits header and footer blocks from explicitly supplied JSON.
 

@@ -648,6 +648,8 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    if args.asset_dir is not None and not args.asset_dir.is_dir():
+        parser.error("--asset-dir 必须是现有的本地图片目录")
 
     sheets, styles, manifest = build_payload(
         args.source,

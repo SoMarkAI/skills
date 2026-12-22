@@ -5,12 +5,24 @@ from __future__ import annotations
 import http.client
 import ipaddress
 from pathlib import Path
+import re
 import socket
 import tempfile
 from urllib.parse import urlsplit
 
 
+# Free-tier images are served by a single HTTPS redirect to the same object.
+_OXR_HOSTS = {"free-oxr.somark.cn", "free-oxr.somark.ai"}
+_OXR_FILE = re.compile(r"/api/v1/files/([0-9a-f]{32})/([0-9a-f]{64}\.[a-z0-9]{2,5})")
+_OXR_STORAGE = "oxr-free-1256717709.cos.ap-shanghai.myqcloud.com"
+_PROXY_RANGE = ipaddress.ip_network("198.18.0.0/15")
+
+
 class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    # Some local DNS proxies synthesize addresses in this benchmarking range.
+    # This exception is restricted to the two verified legs of an OXR file fetch.
+    oxr_file = False
+
     def connect(self) -> None:
         # Check the whole answer, then connect to the checked sockaddr directly.
         # Resolve only once; keep the original hostname for TLS and the Host header.
@@ -23,6 +35,8 @@ class _PublicHTTPSConnection(http.client.HTTPSConnection):
                 if ip.is_site_local or ip.sixtofour or ip.teredo:
                     raise ValueError("image host uses a local or tunneled address")
                 ip = ip.ipv4_mapped or ip
+            if self.oxr_file and ip in _PROXY_RANGE:
+                continue
             if not ip.is_global or ip.is_multicast or ip.is_reserved:
                 raise ValueError("image host has a non-public address")
 
@@ -108,12 +122,27 @@ def download_remote_image(
     timeout: float = 30.0,
     max_bytes: int = 50 * 1024 * 1024,
 ) -> Path:
-    """Fetch one direct public HTTPS image into a private staging directory."""
+    """Fetch a direct public image or follow the official OXR file-to-storage mapping once."""
     host, target = image_target(reference)
+    match = _OXR_FILE.fullmatch(target) if host in _OXR_HOSTS else None
+    return _fetch(host, target, destination_dir, timeout, max_bytes, match, from_storage=False)
+
+
+def _fetch(
+    host: str, target: str, destination_dir: Path, timeout: float, max_bytes: int,
+    oxr_file: re.Match[str] | None, *, from_storage: bool,
+) -> Path:
     conn = _PublicHTTPSConnection(host, 443, timeout=timeout)
+    conn.oxr_file = oxr_file is not None
     try:
         conn.request("GET", target, headers={"User-Agent": "SoMark-PDF-Online/1"})
         with conn.getresponse() as response:
+            if response.status == 307 and oxr_file and not from_storage:
+                storage, path = image_target(response.getheader("Location", ""))
+                task, filename = oxr_file.groups()
+                if storage != _OXR_STORAGE or path.partition("?")[0] != f"/oxr-free/v1/{task}/assets/{filename}":
+                    raise ValueError("unexpected image destination")
+                return _fetch(storage, path, destination_dir, timeout, max_bytes, oxr_file, from_storage=True)
             if response.status != 200:
                 raise ValueError("image request failed or redirected")
             declared = response.getheader("Content-Length")

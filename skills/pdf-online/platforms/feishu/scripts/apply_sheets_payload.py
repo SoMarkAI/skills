@@ -41,29 +41,53 @@ def write_json(path: Path, payload: Any) -> None:
     )
 
 
+def local_match(image: dict[str, Any], assets: dict[str, str]) -> Path | None:
+    # Never use the paths stored in the manifest as file access permissions.
+    if assets:
+        for url in image.get("urls") or []:
+            try:
+                match = local_asset_for_url(str(url), assets)
+            except ValueError:
+                continue
+            if match:
+                return Path(match)
+    return None
+
+
+def missing_local_images(
+    manifest: dict[str, Any], assets: dict[str, str]
+) -> list[dict[str, Any]]:
+    return [
+        {"sheet_name": table.get("sheet_name"), "cell": image.get("cell"),
+         "reason": "missing_local_asset"}
+        for table in manifest.get("tables", [])
+        for image in table.get("images", [])
+        if image.get("local_path") and not local_match(image, assets)
+    ]
+
+
 def resolve_image_path(
     image: dict[str, Any],
     staging_dir: Path,
     cache: dict[str, Path],
     assets: dict[str, str],
 ) -> Path | None:
-    # A manifest is data, not permission to upload its local_path or asset_dir.
+    asset = local_match(image, assets)
+    if asset:
+        try:
+            return stage_local_image(asset, staging_dir, MAX_IMAGE_BYTES)
+        except (OSError, ValueError):
+            return None
+    # An image previously matched locally must never silently trigger a network request.
+    if image.get("local_path"):
+        return None
     references = [str(url).strip() for url in image.get("urls") or []]
-    if assets:
-        for reference in references:
-            try:
-                asset = local_asset_for_url(reference, assets)
-                if asset:
-                    return stage_local_image(Path(asset), staging_dir, MAX_IMAGE_BYTES)
-            except (ValueError, OSError):
-                print("Skipped invalid local table image", file=sys.stderr)
     for reference in references:
         if reference in cache:
             return cache[reference]
         try:
             downloaded = download_remote_image(reference, staging_dir, max_bytes=MAX_IMAGE_BYTES)
         except (OSError, ValueError):
-            print("Skipped unsafe or unavailable table image", file=sys.stderr)
             continue
         cache[reference] = downloaded
         return downloaded
@@ -351,9 +375,9 @@ def apply_embedded_images(
     max_retries: int,
     retry_delay: float,
     inter_image_delay: float,
-    asset_dir: Path | None = None,
-) -> int:
-    assets = build_asset_index(asset_dir)
+    assets: dict[str, str],
+) -> dict[str, Any]:
+    failures = []
     applied = 0
     cwd = cwd.resolve()
     with tempfile.TemporaryDirectory(prefix=".sheets_images_", dir=cwd) as raw:
@@ -363,10 +387,13 @@ def apply_embedded_images(
             sheet_name = table.get("sheet_name")
             for image in table.get("images", []):
                 cell = image.get("cell")
+                location = {"sheet_name": sheet_name, "cell": cell}
                 if not sheet_name or not cell:
+                    failures.append({**location, "reason": "invalid_cell"})
                     continue
                 image_path = resolve_image_path(image, staging_dir, remote_cache, assets)
                 if image_path is None:
+                    failures.append({**location, "reason": "image_unavailable"})
                     continue
                 image_arg = image_path.relative_to(cwd)
                 try:
@@ -392,11 +419,17 @@ def apply_embedded_images(
                         retry_delay=retry_delay,
                     )
                 except (RuntimeError, OSError):
-                    print("Skipped failed table image upload", file=sys.stderr)
+                    failures.append({**location, "reason": "upload_failed"})
                     continue
                 applied += 1
                 time.sleep(inter_image_delay)
-    return applied
+    return {
+        "ok": not failures,
+        "status": "partial" if failures else "applied",
+        "embedded_image_count": applied,
+        "failed_image_count": len(failures),
+        "image_failures": failures,
+    }
 
 
 def main() -> int:
@@ -428,7 +461,7 @@ def main() -> int:
     mode.add_argument(
         "--images-only",
         action="store_true",
-        help="Only embed locally matched images into an existing workbook.",
+        help="Only embed images into an existing workbook without changing values or styles.",
     )
     parser.add_argument("--operation-batch-size", type=int, default=50)
     parser.add_argument("--max-retries", type=int, default=4)
@@ -445,11 +478,25 @@ def main() -> int:
     if len(sheets) != len(styles):
         raise ValueError("sheets_payload.json and styles_payload.json do not align")
 
+    # Check before writing styles, merges or values, even on resume.
+    assets = build_asset_index(args.asset_dir)
+    missing = missing_local_images(manifest, assets)
+    if missing or (args.asset_dir is not None and not args.asset_dir.is_dir()):
+        print(json.dumps({
+            "ok": False,
+            "status": "blocked",
+            "error": "无法匹配本地图片，请用 --asset-dir 指定原素材目录并确认文件存在。未执行远程操作。",
+            "embedded_image_count": 0,
+            "failed_image_count": len(missing),
+            "image_failures": missing,
+        }, ensure_ascii=False))
+        return 2
+
     cli = find_lark_cli()
     locator = locator_args(args)
 
     if args.images_only:
-        image_count = apply_embedded_images(
+        image_report = apply_embedded_images(
             cli,
             manifest,
             locator=locator,
@@ -457,19 +504,10 @@ def main() -> int:
             max_retries=args.max_retries,
             retry_delay=args.retry_delay,
             inter_image_delay=args.inter_batch_delay,
-            asset_dir=args.asset_dir,
+            assets=assets,
         )
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "mode": "images-only",
-                    "embedded_image_count": image_count,
-                },
-                ensure_ascii=False,
-            )
-        )
-        return 0
+        print(json.dumps({"mode": "images-only", **image_report}, ensure_ascii=False))
+        return 0 if image_report["ok"] else 2
 
     with tempfile.TemporaryDirectory(prefix=".sheets_deploy_", dir=payload_dir) as raw:
         temp_dir = Path(raw)
@@ -550,7 +588,7 @@ def main() -> int:
                 retry_delay=args.retry_delay,
                 inter_batch_delay=args.inter_batch_delay,
             )
-        image_count = apply_embedded_images(
+        image_report = apply_embedded_images(
             cli,
             manifest,
             locator=locator,
@@ -558,12 +596,11 @@ def main() -> int:
             max_retries=args.max_retries,
             retry_delay=args.retry_delay,
             inter_image_delay=args.inter_batch_delay,
-            asset_dir=args.asset_dir,
+            assets=assets,
         )
     print(
         json.dumps(
             {
-                "ok": True,
                 "mode": "enhance-only" if args.enhance_only else "full",
                 "sheet_count": len(sheets),
                 "style_operation_count": len(style_operations),
@@ -571,12 +608,12 @@ def main() -> int:
                 "merge_count": len(merge_operations),
                 "skipped_merge_count": len(skipped_merges),
                 "merge_degradations": skipped_merges,
-                "embedded_image_count": image_count,
+                **image_report,
             },
             ensure_ascii=False,
         )
     )
-    return 0
+    return 0 if image_report["ok"] else 2
 
 
 if __name__ == "__main__":
