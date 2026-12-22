@@ -20,7 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "somark-
 
 from add_text_layer import add_page, parse_source, run, verify
 from alignment import Glyph, LocalOCR, Placement, align
-from pdf_overlay import array, dictionary, from_page, name, stream, write_overlay
+from pdf_overlay import Geometry, array, dictionary, from_page, name, stream, write_overlay
+from word_tracing import trace_spans
 from page_objects import page_objects
 from somark_content import content_regions, inline_text, read_pages, table_layout
 from text_preflight import inspect_page
@@ -126,9 +127,12 @@ class SkillTests(unittest.TestCase):
             root = Path(directory)
             parser_script = root / "somark_parser.py"
             parser_script.touch()
+            metadata = root / "_meta.json"
             source = root / "results_index.pdf"
             source.write_bytes(b"original PDF")
             wrapped = {"data": {"result": {"outputs": {"json": records()}}}}
+
+            supports_tracing = False
 
             def invoke(command, **options):
                 self.assertEqual(command[:2], [sys.executable, str(parser_script.resolve())])
@@ -142,6 +146,7 @@ class SkillTests(unittest.TestCase):
                 self.assertFalse(features["enable_text_cross_page"])
                 self.assertFalse(features["enable_table_cross_page"])
                 self.assertTrue(features["keep_header_footer"])
+                self.assertEqual(features.get("enable_word_tracing", False), supports_tracing)
                 output = Path(command[command.index("-o") + 1])
                 output.mkdir()
                 (output / "results_index.json").write_text("{}", encoding="utf-8")
@@ -151,7 +156,64 @@ class SkillTests(unittest.TestCase):
             with patch.dict("os.environ", {"SOMARK_API_KEY": "test-key"}), \
                     patch("add_text_layer.subprocess.run", side_effect=invoke) as parser:
                 self.assertEqual(parse_source(source, parser_script), wrapped)
-            parser.assert_called_once()
+                metadata.write_text('{"slug":"somark-document-parser","version":"1.2.0"}')
+                supports_tracing = True
+                self.assertEqual(parse_source(source, parser_script), wrapped)
+                supports_tracing = False
+                self.assertEqual(parse_source(source, parser_script, word_tracing=False), wrapped)
+            self.assertEqual(parser.call_count, 3)
+
+    def test_table_amounts_keep_full_and_partial_search_and_tags(self):
+        amount = "17,794.89"
+        content = "<table><tr><th>Balance</th></tr>" + f"<tr><td>${amount}$</td></tr>" * 2 + "</table>"
+        chars = []
+        boxes = []
+        widths = (4, 6, 2, 4, 6, 5, 2, 6, 5)
+        for start_x, y, start in zip((32, 94), (55, 96),
+                                     (content.index(amount), content.rindex(amount))):
+            x = start_x
+            row = []
+            for i, width in enumerate(widths):
+                char_box = [x, y, x + width, y + 9]
+                row.append(char_box)
+                chars.append([start + i, start + i + 1, *char_box])
+                x += width + (0.6 if i % 2 else 1.1)
+            boxes.append(row)
+        record = {"page_size": {"w": 200, "h": 180}, "blocks": [
+            {"type": "table", "format": "html", "bbox": [10, 18, 175, 118],
+             "content": content, "chars": chars},
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / "scan.pdf"
+            target = original.with_name("traced.pdf")
+            fixture_pdf(original, raster=True, words="")
+            with PdfReader(original) as source, sopdf.open(original) as document:
+                geometry = from_page(source.pages[0])
+                _, placements, blocks = add_page(document[0], geometry, record, LocalOCR("eng", "block"), False)
+            traced = [item for item in blocks[0]["ranges"] if item["text"] == amount]
+            self.assertEqual([item["position_granularity"] for item in traced], ["character", "character"])
+            self.assertNotEqual(traced[0]["source_ranges_utf16"], traced[1]["source_ranges_utf16"])
+            plans = {0: (geometry, placements)}
+            write_overlay(original, target, plans, blocks={0: blocks})
+            verify(original, target, plans)
+            with sopdf.open(target) as restored:
+                page = restored[0]
+                for query, first, last in ((amount, 0, 8), ("794", 3, 5)):
+                    hits = sorted(page.search(query), key=lambda rect: -rect.y1)
+                    self.assertEqual(len(hits), 2)
+                    for bbox, row in zip(hits, boxes):
+                        self.assertAlmostEqual(bbox.x0, row[first][0], delta=0.2)
+                        self.assertAlmostEqual(bbox.x1, row[last][2], delta=0.2)
+                        self.assertEqual(page.get_text(rect=bbox), query)
+            with PdfReader(target) as restored:
+                self.assertIn("/StructTreeRoot", restored.root_object)
+                self.assertIn("/StructParents", restored.pages[0])
+
+    def test_tracing_uses_utf16_offsets_and_rejects_split_surrogate(self):
+        block = {"type": "text", "content": "A😀中",
+                 "chars": [[1, 2, 10, 8, 16, 20], [3, 4, 35, 8, 45, 20]]}
+        spans = trace_spans(block, block["content"], Geometry((0, 0, 100, 100), 0), (100, 100))
+        self.assertEqual([(span.start, span.end, span.source_start) for span in spans], [(2, 3, 3)])
 
     def test_wrapped_json_checks_identity(self):
         sample = {"data":{"result":{"source_sha256":"abc",
