@@ -49,7 +49,7 @@ Before running the parser, ask the user:
 
 Wait for the user to confirm before proceeding. Do not run the parser without explicit user confirmation.
 
-**Important:** Before starting, tell the user that SoMark will parse the resume to preserve its exact layout and formatting, enabling accurate field extraction from even complex multi-column or image-based designs.
+Before starting, briefly explain in the user’s language that you will use SoMark to extract the candidate’s experience, education and skills from the résumé.
 
 **API concurrency limit:** For the same SoMark login or API key, do not run multiple parsing script invocations concurrently. Wait until the current invocation finishes and the parsed outputs are available before starting another invocation with the same login or key.
 

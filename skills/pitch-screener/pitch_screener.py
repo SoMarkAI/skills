@@ -57,17 +57,17 @@ def parse_json_list(value: str) -> list[str]:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(f"数组参数必须是合法 JSON: {exc}") from exc
+        raise argparse.ArgumentTypeError(f"JSON 数组格式有误，请检查第 {exc.lineno} 行第 {exc.colno} 列附近的内容。") from exc
 
     if not isinstance(parsed, list) or not parsed:
         raise argparse.ArgumentTypeError(
-            '数组参数必须是 JSON 数组，例如 \'["markdown", "json"]\''
+            '请使用 JSON 数组指定输出格式，例如 \'["markdown", "json"]\''
         )
 
     normalized: list[str] = []
     for item in parsed:
         if not isinstance(item, str) or not item.strip():
-            raise argparse.ArgumentTypeError("数组参数中的每一项都必须是非空字符串")
+            raise argparse.ArgumentTypeError("请为每个输出格式提供非空字符串，例如 \"markdown\" 或 \"json\"。")
         normalized.append(item.strip())
 
     return normalized
@@ -77,16 +77,16 @@ def parse_json_dict(value: str) -> dict[str, Any]:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(f"字典参数必须是合法 JSON: {exc}") from exc
+        raise argparse.ArgumentTypeError(f"JSON 对象格式有误，请检查第 {exc.lineno} 行第 {exc.colno} 列附近的内容。") from exc
 
     if not isinstance(parsed, dict):
         raise argparse.ArgumentTypeError(
-            '字典参数必须是 JSON 对象，例如 \'{"image": "url"}\''
+            "请使用 JSON 对象，并用双引号括起字段名。"
         )
 
     for key, item in parsed.items():
         if isinstance(item, str) and not item.strip():
-            raise argparse.ArgumentTypeError(f"字典参数中的字段 '{key}' 不能为空字符串")
+            raise argparse.ArgumentTypeError(f"字段 {key} 的值不能为空。请提供有效值或移除该字段。")
         if isinstance(item, str):
             parsed[key] = item.strip()
 
@@ -98,7 +98,7 @@ def parse_args() -> argparse.Namespace:
         description="SoMark Pitch Screener：解析融资演示文稿，生成投资备忘录所需的结构化内容"
     )
     parser.add_argument(
-        "-f", "--file", required=True, type=str, help="Pitch deck 文件路径"
+        "-f", "--file", required=True, type=str, help="融资演示文稿路径"
     )
     parser.add_argument(
         "-o",
@@ -111,25 +111,25 @@ def parse_args() -> argparse.Namespace:
         "--output-formats",
         type=parse_json_list,
         default=["markdown", "json"],
-        help='输出格式，传 JSON 数组，例如 \'["markdown", "json"]\'',
+        help='输出格式（JSON 数组），例如 \'["markdown", "json"]\'',
     )
     parser.add_argument(
         "--element-formats",
         type=parse_json_dict,
         default=DEFAULT_ELEMENT_FORMATS,
-        help='元素格式，传 JSON 对象，例如 \'{"image": "url", "formula": "latex", "table": "html"}\'',
+        help='元素格式（JSON 对象），例如 \'{"image": "url", "formula": "latex", "table": "html"}\'',
     )
     parser.add_argument(
         "--feature-config",
         type=parse_json_dict,
         default=DEFAULT_FEATURE_CONFIGS,
-        help='功能配置，传 JSON 对象，例如 \'{"enable_inline_image": true, "enable_table_image": true}\'',
+        help='功能配置（JSON 对象），例如 \'{"enable_inline_image": true, "enable_table_image": true}\'',
     )
     parser.add_argument(
         "--base-url",
         type=str,
         default="",
-        help="SoMark API base URL（覆盖 SOMARK_BASE_URL 环境变量），"
+        help="SoMark 官方 API 地址或已配置的私有化部署地址，"
         "例如 https://somark.cn/api/v1（中国大陆）或 https://somark.ai/api/v1（海外）",
     )
     return parser.parse_args()
@@ -157,7 +157,7 @@ async def submit_task(
     body = await somark.post(session, "/parse/async", build_form)
     task_id = (body.get("data") or {}).get("task_id")
     if not task_id:
-        raise RuntimeError(f"响应中缺少 task_id: {body}")
+        raise RuntimeError("SoMark 未返回任务编号（task_id），无法查询解析进度。请检查服务地址和接口版本。")
     return task_id
 
 
@@ -175,20 +175,20 @@ async def poll_task(session: aiohttp.ClientSession, somark: somark_auth.Connecti
         data = body.get("data") or {}
         status = data.get("status")
         if status == "FAILED":
-            raise RuntimeError(f"SoMark 任务失败: {data}")
+            raise RuntimeError(f"SoMark 解析失败（task_id={task_id}）。如需排查，请向技术支持提供任务编号。")
         if status == "SUCCESS":
             result = data.get("result") or {}
             return result.get("outputs") or result
 
-    raise RuntimeError(f"任务轮询超时: task_id={task_id}")
+    raise RuntimeError(f"等待解析结果超时（task_id={task_id}）。任务可能仍在执行，请先确认任务状态，避免重复提交。")
 
 
 def validate_requested_outputs(outputs: dict[str, Any], output_formats: list[str]) -> None:
     if not isinstance(outputs, dict):
-        raise RuntimeError("SoMark 返回结果中的 outputs 不是对象")
+        raise RuntimeError("SoMark 返回的 outputs 字段格式有误，无法读取解析结果。")
     missing = [name for name in output_formats if outputs.get(name) is None]
     if missing:
-        raise RuntimeError(f"SoMark 返回结果缺少请求的输出格式: {', '.join(missing)}")
+        raise RuntimeError(f"SoMark 未返回请求的输出（{', '.join(missing)}）。请确认当前服务支持所选输出格式。")
 
 
 async def main() -> None:
@@ -197,10 +197,10 @@ async def main() -> None:
 
     file_path = Path(args.file).resolve()
     if not file_path.exists():
-        print(f"错误：文件不存在: {file_path}")
+        print(f"错误：找不到文件，请检查文件路径（{file_path}）。")
         raise SystemExit(1)
     if file_path.suffix.lower() not in SUPPORTED_FORMATS:
-        print(f"错误：不支持的文件格式: {file_path.suffix}")
+        print(f"错误：不支持该文件格式（{file_path.suffix or '无扩展名'}）。支持的扩展名为 {', '.join(sorted(SUPPORTED_FORMATS))}。")
         raise SystemExit(1)
 
     output_dir = Path(args.output).resolve()
@@ -210,7 +210,7 @@ async def main() -> None:
     for output_format in output_formats:
         if output_format not in SUPPORTED_OUTPUT_FORMATS:
             supported = ", ".join(sorted(SUPPORTED_OUTPUT_FORMATS))
-            print(f"错误：不支持的输出格式: {output_format}，仅支持: {supported}")
+            print(f"错误：--output-formats 不支持 {output_format}。可选格式为 {supported}。")
             raise SystemExit(1)
 
     element_formats = DEFAULT_ELEMENT_FORMATS.copy()
@@ -218,16 +218,16 @@ async def main() -> None:
     for key, value in element_formats.items():
         if key not in SUPPORTED_ELEMENT_FORMATS:
             supported = ", ".join(SUPPORTED_ELEMENT_FORMATS.keys())
-            print(f"错误：不支持的元素格式: {key}，仅支持: {supported}")
+            print(f"错误：--element-formats 不支持字段 {key}。可用字段为 {supported}。")
             raise SystemExit(1)
         if not isinstance(value, str):
             print(
-                f"错误：元素格式 {key} 的值必须是字符串，当前值: {value}, 类型: {type(value)}"
+                f"错误：--element-formats 中的 {key} 必须是字符串，请用双引号括起字段值。"
             )
             raise SystemExit(1)
         if value not in SUPPORTED_ELEMENT_FORMATS[key]:
             supported = ", ".join(SUPPORTED_ELEMENT_FORMATS[key])
-            print(f"错误：元素格式 {key} 不支持值: {value}，仅支持: {supported}")
+            print(f"错误：--element-formats 中的 {key} 不支持 {value}。可选值为 {supported}。")
             raise SystemExit(1)
 
     feature_config = DEFAULT_FEATURE_CONFIGS.copy()
@@ -235,11 +235,11 @@ async def main() -> None:
     for key, value in feature_config.items():
         if key not in DEFAULT_FEATURE_CONFIGS:
             supported = ", ".join(DEFAULT_FEATURE_CONFIGS.keys())
-            print(f"错误：不支持的功能配置: {key}，仅支持: {supported}")
+            print(f"错误：--feature-config 不支持字段 {key}。可用字段为 {supported}。")
             raise SystemExit(1)
         if not isinstance(value, bool):
             print(
-                f"错误：功能配置 {key} 的值必须是布尔值，当前值: {value}, 类型: {type(value)}"
+                f"错误：--feature-config 中的 {key} 仅支持 true 或 false，请勿添加引号。"
             )
             raise SystemExit(1)
 
@@ -254,11 +254,11 @@ async def main() -> None:
     if page_rotate or somark.tier != "private":
         feature_config["enable_page_rotate"] = page_rotate
 
-    print(f"\n开始解析 Pitch Deck: {file_path.name}")
+    print(f"\n开始解析融资演示文稿： {file_path.name}")
     start = time.time()
 
     async with aiohttp.ClientSession() as session:
-        print("  提交解析任务...")
+        print("  正在提交解析任务…")
         task_id = await submit_task(
             session,
             somark,
@@ -267,7 +267,7 @@ async def main() -> None:
             element_formats,
             feature_config,
         )
-        print(f"  等待结果 (task_id={task_id})...")
+        print(f"  正在等待解析结果（task_id={task_id}）")
         outputs = await poll_task(session, somark, task_id)
         validate_requested_outputs(outputs, output_formats)
 
@@ -284,11 +284,11 @@ async def main() -> None:
 
     if md_content:
         md_path.write_text(md_content, encoding="utf-8")
-        print(f"  Markdown 已保存: {md_path}")
+        print(f"  Markdown 已保存：{md_path}")
 
     if json_content:
         json_path.write_text(json.dumps(json_content, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"  JSON 已保存: {json_path}")
+        print(f"  JSON 已保存：{json_path}")
 
  
 
@@ -305,7 +305,7 @@ async def main() -> None:
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    print(f"\n完成：耗时 {elapsed} 秒")
+    print(f"\n解析完成，耗时 {elapsed} 秒")
     print(f"输出目录：{output_dir}")
 
 

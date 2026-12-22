@@ -49,14 +49,14 @@ def document_id(value: str) -> str:
         value = value.split("/docx/", 1)[1].split("?", 1)[0].split("#", 1)[0]
     match = DOCUMENT_RE.fullmatch(value.strip())
     if not match:
-        raise ValueError(f"Unable to read Feishu document token from: {value}")
+        raise ValueError("Invalid --document value. Provide a Feishu /docx/ URL or a document token.")
     return match.group("token")
 
 
 def _lark_command() -> list[str]:
     executable = shutil.which("lark-cli.cmd") or shutil.which("lark-cli")
     if not executable:
-        raise RuntimeError("lark-cli was not found on PATH")
+        raise RuntimeError("Cannot find lark-cli. Check the installation and PATH.")
     path = Path(executable)
     if path.suffix.lower() == ".cmd":
         run_js = path.parent / "node_modules" / "@larksuite" / "cli" / "scripts" / "run.js"
@@ -1387,7 +1387,7 @@ def main() -> int:
     if manifest_version not in SUPPORTED_MANIFEST_VERSIONS:
         supported = ", ".join(sorted(SUPPORTED_MANIFEST_VERSIONS))
         print(
-            f"The manifest version must be one of: {supported}",
+            f"Unsupported manifest version. Use a manifest from convert_to_feishu.py (supported versions: {supported}).",
             file=sys.stderr,
         )
         return 1

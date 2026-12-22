@@ -103,7 +103,7 @@ def find_lark_cli() -> str:
         resolved = shutil.which(candidate)
         if resolved:
             return resolved
-    raise FileNotFoundError("lark-cli is not available on PATH")
+    raise FileNotFoundError("Cannot find lark-cli. Check the installation and PATH.")
 
 
 def run_lark(
@@ -157,10 +157,10 @@ def locator_args(args: argparse.Namespace) -> list[str]:
     if args.preview_checkpoint:
         checkpoint = load_json(args.preview_checkpoint.resolve())
         if checkpoint.get("phase") != "preview_ready":
-            raise ValueError("preview checkpoint is not ready for enhancement")
+            raise ValueError("The preview is not ready. Use the checkpoint from a completed create_sheets_preview.py run.")
         spreadsheet_token = checkpoint.get("spreadsheet_token")
         if not isinstance(spreadsheet_token, str) or not spreadsheet_token.strip():
-            raise ValueError("preview checkpoint does not contain a spreadsheet token")
+            raise ValueError("Missing spreadsheet_token. Replace --preview-checkpoint with --url and the existing workbook URL.")
         return ["--spreadsheet-token", spreadsheet_token]
     return ["--url", args.url]
 
@@ -438,7 +438,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("payload_dir", type=Path)
-    parser.add_argument("--asset-dir", type=Path, help="仅从显式指定的目录读取本地图片")
+    parser.add_argument("--asset-dir", type=Path, help="读取本地图片时，请指定与准备表格时相同的素材目录")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--spreadsheet-token")
     target.add_argument("--url")
@@ -476,7 +476,7 @@ def main() -> int:
     style_by_name = {style["name"]: style for style in styles}
 
     if len(sheets) != len(styles):
-        raise ValueError("sheets_payload.json and styles_payload.json do not align")
+        raise ValueError("Worksheet counts differ. Use sheets_payload.json and styles_payload.json from the same preparation run.")
 
     # Check before writing styles, merges or values, even on resume.
     assets = build_asset_index(args.asset_dir)
@@ -485,7 +485,7 @@ def main() -> int:
         print(json.dumps({
             "ok": False,
             "status": "blocked",
-            "error": "无法匹配本地图片，请用 --asset-dir 指定原素材目录并确认文件存在。未执行远程操作。",
+            "error": "未执行远程操作。请用 --asset-dir 指定准备表格时使用的本地图片目录，并确认目录和所需图片均存在。",
             "embedded_image_count": 0,
             "failed_image_count": len(missing),
             "image_failures": missing,

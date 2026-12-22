@@ -48,34 +48,34 @@ class CatalogError(ValueError):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate a nested catalog tree JSON with SoMark"
+        description="从文档或已有的 SoMark JSON 解析结果中提取多级目录，保存为 JSON 文件。"
     )
     input_group = parser.add_mutually_exclusive_group(required=True)
-    input_group.add_argument("--file", "-f", help="source document path")
-    input_group.add_argument("--dir", "-d", help="directory of source documents")
-    input_group.add_argument("--json", dest="json_input", help="SoMark JSON path")
+    input_group.add_argument("--file", "-f", help="待解析的文档路径")
+    input_group.add_argument("--dir", "-d", help="批量解析的文档目录")
+    input_group.add_argument("--json", dest="json_input", help="已有的 SoMark JSON 文件路径（本地提取，无需上传文档）")
     parser.add_argument(
         "--output",
         "-o",
         default="catalog-output",
-        help="output directory (default: ./catalog-output)",
+        help="输出目录（默认为 ./catalog-output）",
     )
     parser.add_argument(
         "--base-url",
         default="",
-        help="override SOMARK_BASE_URL for source document parsing",
+        help="解析文档时使用的 SoMark 官方 API 地址或已配置的私有化部署地址",
     )
     parser.add_argument(
         "--poll-interval",
         type=float,
         default=2.0,
-        help="poll interval in seconds (default: 2)",
+        help="查询任务状态的间隔（秒，默认 2）",
     )
     parser.add_argument(
         "--timeout",
         type=float,
         default=1800.0,
-        help="overall polling timeout in seconds (default: 1800)",
+        help="等待解析结果的最长时间（秒，默认 1800）",
     )
     return parser.parse_args()
 
@@ -84,9 +84,9 @@ def load_json(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
-        raise FileNotFoundError(f"JSON file not found: {path}") from None
+        raise FileNotFoundError(f"找不到 JSON 文件，请检查 --json 指定的路径（{path}）。") from None
     except json.JSONDecodeError as exc:
-        raise CatalogError(f"invalid JSON in {path}: {exc}") from exc
+        raise CatalogError(f"文件 {path} 的 JSON 格式有误，请检查第 {exc.lineno} 行第 {exc.colno} 列附近的内容。") from exc
 
 
 def _catalog_value(container: Any) -> list[Any] | None:
@@ -96,7 +96,7 @@ def _catalog_value(container: Any) -> list[Any] | None:
     if value is None:
         return []
     if not isinstance(value, list):
-        raise CatalogError("catalog exists but is not an array")
+        raise CatalogError("catalog 字段格式有误，请提供 JSON 数组。")
     return value
 
 
@@ -104,7 +104,7 @@ def extract_catalog(payload: Any) -> list[Any]:
     if isinstance(payload, list):
         return payload
     if not isinstance(payload, dict):
-        raise CatalogError("SoMark JSON must be an object or a catalog array")
+        raise CatalogError("请提供包含 catalog 字段的 SoMark JSON 对象，或直接提供目录数组。")
 
     candidates: list[Any] = [payload]
     result = payload.get("result")
@@ -123,8 +123,8 @@ def extract_catalog(payload: Any) -> list[Any]:
             return catalog
 
     raise CatalogError(
-        "no catalog found; expected data.result.catalog, result.catalog, "
-        "top-level catalog, or a direct catalog array"
+        "未找到目录数据。请提供包含 data.result.catalog、result.catalog、"
+        "data.catalog 或顶层 catalog 字段的解析结果，或直接提供目录数组。"
     )
 
 
@@ -167,7 +167,7 @@ def write_catalog(
 
 def document_paths(directory: Path) -> list[Path]:
     if not directory.is_dir():
-        raise FileNotFoundError(f"directory not found: {directory}")
+        raise FileNotFoundError(f"找不到输入目录，请检查 -d 指定的路径（{directory}）。")
     paths = sorted(
         (
             path
@@ -178,7 +178,7 @@ def document_paths(directory: Path) -> list[Path]:
     )
     if not paths:
         supported = ", ".join(sorted(SUPPORTED_DOCUMENT_FORMATS))
-        raise ValueError(f"no supported documents found; supported extensions: {supported}")
+        raise ValueError(f"目录 {directory} 中未找到可解析的文件。支持的扩展名为 {supported}。")
     return paths
 
 
@@ -203,10 +203,10 @@ def process_document(
     args: argparse.Namespace,
 ) -> dict[str, str]:
     if not path.is_file():
-        raise FileNotFoundError(f"document not found: {path}")
+        raise FileNotFoundError(f"找不到文件，请检查文件路径（{path}）。")
     if path.suffix.lower() not in SUPPORTED_DOCUMENT_FORMATS:
-        raise ValueError(f"unsupported document format: {path.suffix}")
-    print(f"Parsing with SoMark: {path}")
+        raise ValueError(f"不支持该文件格式（{path.suffix or '无扩展名'}）。支持的扩展名为 {', '.join(sorted(SUPPORTED_DOCUMENT_FORMATS))}。")
+    print(f"正在解析文档（{path}）")
     response = parse_document(
         path,
         base_url=args.base_url or None,
@@ -233,10 +233,10 @@ def print_outputs(outputs: dict[str, str]) -> None:
 def main() -> int:
     args = parse_args()
     if args.poll_interval <= 0:
-        print("error: --poll-interval must be greater than zero", file=sys.stderr)
+        print("错误：--poll-interval 必须大于 0，单位为秒。", file=sys.stderr)
         return 2
     if args.timeout <= 0:
-        print("error: --timeout must be greater than zero", file=sys.stderr)
+        print("错误：--timeout 必须大于 0，单位为秒。", file=sys.stderr)
         return 2
 
     output_dir = Path(args.output).expanduser().resolve()
@@ -266,14 +266,14 @@ def main() -> int:
                 raise
             except Exception as exc:  # Continue other documents in directory mode.
                 failures += 1
-                print(f"failed: {path}: {exc}", file=sys.stderr)
-        print(f"Completed {len(paths) - failures}/{len(paths)} documents")
+                print(f"文件 {path} 处理失败：{exc}", file=sys.stderr)
+        print(f"目录提取完成，成功 {len(paths) - failures} 个文件，失败 {failures} 个。")
         return 1 if failures else 0
     except SoMarkLoginRequired as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"错误：{exc}", file=sys.stderr)
         return EXIT_LOGIN_REQUIRED
     except (CatalogError, SoMarkError, FileNotFoundError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"错误：{exc}", file=sys.stderr)
         return 1
 
 

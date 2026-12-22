@@ -48,7 +48,7 @@ class SoMarkLoginRequired(SoMarkError):
 
 def _escape_disposition(value: str) -> str:
     if "\r" in value or "\n" in value:
-        raise ValueError("multipart field values cannot contain line breaks")
+        raise ValueError("上传字段或文件名中含有换行符，请移除后重试。")
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
@@ -93,9 +93,9 @@ def _decode_json(raw: bytes, context: str) -> dict[str, Any]:
     try:
         payload = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SoMarkError(f"{context} returned invalid JSON: {exc}") from exc
+        raise SoMarkError(f"{context} 返回的内容无法解析为 JSON，请核对服务地址。") from exc
     if not isinstance(payload, dict):
-        raise SoMarkError(f"{context} returned a non-object JSON response")
+        raise SoMarkError(f"{context} 返回的 JSON 结构有误，预期为对象。")
     return payload
 
 
@@ -108,12 +108,11 @@ def _request_json(
     try:
         raw = somark.request(path, build_body, timeout)
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
         transient = exc.code == 429 or exc.code >= 500
         error_type = SoMarkTransientError if transient else SoMarkError
-        raise error_type(f"HTTP {exc.code}: {body}") from exc
+        raise error_type(somark_auth.http_error_message(exc.code)) from exc
     except urllib.error.URLError as exc:
-        raise SoMarkTransientError(f"network request failed: {exc.reason}") from exc
+        raise SoMarkTransientError(f"无法连接 SoMark 服务（{exc.reason}）。请检查网络和服务地址。") from exc
     except somark_auth.TemporaryError as exc:
         raise SoMarkTransientError(str(exc)) from exc
     except somark_auth.LoginRequired as exc:
@@ -126,8 +125,8 @@ def _request_json(
 def _check_api_error(payload: dict[str, Any], context: str) -> None:
     code = payload.get("code")
     if code not in (None, 0, "0"):
-        message = payload.get("message") or payload.get("msg") or payload
-        raise SoMarkError(f"{context} failed with code {code}: {message}")
+        detail = f"（错误码 {code}）" if type(code) is int and 0 < code < 1000000 else ""
+        raise SoMarkError(f"{context}失败{detail}，请检查服务地址和解析参数。")
 
 
 def submit_parse(
@@ -136,9 +135,9 @@ def submit_parse(
     request_timeout: float = 120.0,
 ) -> str:
     if not file_path.is_file():
-        raise FileNotFoundError(f"file not found: {file_path}")
+        raise FileNotFoundError(f"找不到文件，请检查文件路径（{file_path}）。")
     if file_path.stat().st_size > MAX_FILE_BYTES:
-        raise ValueError("file exceeds SoMark's 200 MB limit")
+        raise ValueError("文件超过 200 MB，请压缩或拆分后重试。")
     try:
         somark.check_upload(file_path)
     except somark_auth.UploadRefused as exc:
@@ -154,11 +153,11 @@ def submit_parse(
         return _encode_multipart([*credential.items(), *fields], "file", file_path)
 
     payload = _request_json(somark, "/parse/async", build_body, request_timeout)
-    _check_api_error(payload, "parse submission")
+    _check_api_error(payload, "提交解析任务")
     data = payload.get("data")
     task_id = data.get("task_id") if isinstance(data, dict) else None
     if not isinstance(task_id, str) or not task_id:
-        raise SoMarkError(f"parse submission did not return task_id: {payload}")
+        raise SoMarkError("SoMark 未返回有效的任务编号（task_id），无法查询解析进度。请检查服务地址和接口版本。")
     return task_id
 
 
@@ -183,17 +182,17 @@ def poll_parse(
         except SoMarkTransientError as exc:
             last_error = str(exc)
             continue
-        _check_api_error(payload, "parse polling")
+        _check_api_error(payload, "查询任务状态")
 
         data = payload.get("data")
         status = str(data.get("status", "")).upper() if isinstance(data, dict) else ""
         if status == "SUCCESS":
             return payload
         if status in {"FAILED", "FAILURE", "ERROR"}:
-            raise SoMarkError(f"SoMark parse failed: {data}")
+            raise SoMarkError(f"SoMark 解析失败（task_id={task_id}）。如需排查，请向技术支持提供任务编号。")
 
-    suffix = f"; last polling error: {last_error}" if last_error else ""
-    raise SoMarkError(f"parse polling timed out for task_id={task_id}{suffix}")
+    suffix = f" 上次查询失败：{last_error}" if last_error else ""
+    raise SoMarkError(f"等待解析结果超时（task_id={task_id}）。任务可能仍在执行，请先确认任务状态，避免重复提交。{suffix}")
 
 
 def parse_document(

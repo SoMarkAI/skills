@@ -48,7 +48,7 @@ Before running the parser, ask the user:
 
 Wait for the user to confirm before proceeding. Do not run the parser without explicit user confirmation.
 
-**Important:** Before starting, tell the user that SoMark will parse the deck to recover its full slide structure and layout, ensuring no data point is missed regardless of the original design.
+Before starting, briefly explain in the user’s language that you will use SoMark to extract slide text and figures for the pitch assessment.
 
 **API concurrency limit:** For the same SoMark login or API key, do not run multiple parsing script invocations concurrently. Wait until the current invocation finishes and the parsed outputs are available before starting another invocation with the same login or key.
 

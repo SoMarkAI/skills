@@ -160,12 +160,12 @@ def _prepare_artifacts(
     structured = _existing_file(json_path, "explicit JSON artifact")
     assets = _existing_dir(assets_dir, "explicit asset directory")
     if (markdown is None) != (structured is None):
-        raise ValueError("explicit artifact mode requires both --markdown and --json")
+        raise ValueError("Provide both --markdown and --json using files from the same SoMark parse.")
     if markdown is not None and structured is not None:
         return _explicit_artifacts(route, source, markdown, structured, assets), 0, 0.0, None
     raise ValueError(
-        "DingTalk publishing requires the exact Markdown and JSON artifacts from the "
-        "official somark-document-parser Skill; source-only publishing is not supported"
+        "A source document alone cannot be published to DingTalk. Use --markdown and --json "
+        "to provide both files from the same official somark-document-parser run."
     )
 
 
@@ -280,9 +280,9 @@ def publish(
     if mode not in {"fast", "strict"}:
         raise ValueError("mode must be 'fast' or 'strict'")
     if table_index is not None and route_name is not RouteName.AITABLE:
-        raise ValueError("table_index is supported only for the AI Table route")
+        raise ValueError("Use --table-index only with --route aitable. Remove it for other routes.")
     if preview_first and route_name is not RouteName.SHEET:
-        raise ValueError("preview_first is supported only for the sheet route")
+        raise ValueError("Use --preview-first only with --route sheet. Remove it for other routes.")
     if not title.strip():
         raise ValueError("title must not be empty")
     evidence = Path(evidence_dir).expanduser().resolve()
@@ -292,7 +292,7 @@ def publish(
     explicit_json = _existing_file(json_path, "explicit JSON artifact")
     hash_inputs = [item for item in (source_path, explicit_md, explicit_json) if item is not None]
     if not hash_inputs:
-        raise ValueError("publish requires a source or explicit artifacts")
+        raise ValueError("To publish to DingTalk, provide --markdown and --json from the same somark-document-parser run.")
     initial_hash = _hash_file(source_path) if source_path is not None else _hash_paths(hash_inputs)
     manifest_path = evidence / PUBLISH_MANIFEST_FILENAME
     manifest = new_manifest(

@@ -50,7 +50,7 @@ Before running the parser, ask the user:
 
 Wait for the user to confirm before proceeding. Do not run the parser without explicit user confirmation.
 
-**Important:** Before starting, tell the user that SoMark will parse the contract to preserve its full clause structure, enabling a thorough review that won't miss buried terms due to formatting issues.
+Before starting, briefly explain in the user’s language that you will use SoMark to identify clauses, obligations and cross-references for review.
 
 **API concurrency limit:** For the same SoMark login or API key, do not run multiple parsing script invocations concurrently. Wait until the current invocation finishes and the parsed outputs are available before starting another invocation with the same login or key.
 

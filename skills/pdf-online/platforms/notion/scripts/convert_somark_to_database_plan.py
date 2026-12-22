@@ -323,9 +323,9 @@ def choose_table(
     tables: list[dict[str, Any]], *, table_page_num: int | None, table_idx: int | None
 ) -> tuple[dict[str, Any], str]:
     if not tables:
-        raise ValueError("no table blocks found; database mode requires a business-record table")
+        raise ValueError("No table blocks found in the SoMark JSON. Choose a document with a table of records for database import.")
     if (table_page_num is None) != (table_idx is None):
-        raise ValueError("table selection requires both page_num and idx")
+        raise ValueError("To select a table, provide its page_num with --table-page and its idx with --table-idx.")
     if table_page_num is not None:
         matches = [
             table for table in tables
@@ -533,7 +533,7 @@ def build_properties_and_records(
         and any(value.strip() for value in record["original_values"].values())
         for record in source_records
     ):
-        warnings.append(f"标题属性 {title_name} 存在空值；对应记录可能在 Notion 中显示为无标题。")
+        warnings.append(f"部分记录的标题字段“{title_name}”为空，在 Notion 中可能显示为“无标题”。")
 
     start_indices = [index for index, name in enumerate(names) if name in START_DATE_NAMES]
     end_indices = [index for index, name in enumerate(names) if name in END_DATE_NAMES]
@@ -557,7 +557,7 @@ def build_properties_and_records(
         if range_is_safe:
             range_pair = candidate_pair
         else:
-            warnings.append("开始/结束日期不能无损合并为日期范围，已分别降级为文本列以保留原值。")
+            warnings.append("部分日期无法组成有效的日期范围。开始日期和结束日期已分列保留，原值可在 original_values 中查看。")
             for date_name in (start_name, end_name):
                 degradations.append(
                     {
@@ -568,7 +568,7 @@ def build_properties_and_records(
                     }
                 )
     elif start_indices or end_indices:
-        warnings.append("开始/结束日期列不成唯一配对，已逐列保留并仅在值完全可靠时使用日期类型。")
+        warnings.append("无法确定开始日期列和结束日期列的唯一对应关系。已分列保留，仅将非空值均符合日期格式的列识别为日期。")
 
     properties: list[dict[str, Any]] = []
     conversion_specs: list[dict[str, Any]] = []
@@ -599,7 +599,7 @@ def build_properties_and_records(
                 "name": range_property_name,
             }
             warnings.append(
-                f"开始日期和结束日期合并为 {range_property_name}；original_values 保留两个原值。"
+                f"开始日期和结束日期已合并为“{range_property_name}”。两列原值保存在 original_values 中。"
             )
         else:
             nonempty_values = [value for value in source_values if value]
@@ -636,7 +636,7 @@ def build_properties_and_records(
                 warnings.append(f"{name} 含非标准或混合日期值，已按文本保留。")
             if property_type == "select":
                 property_spec["options"] = unique_nonempty(source_values)
-                warnings.append(f"{name} 使用 select 而非原生 status，以完整保留源选项。")
+                warnings.append(f"为保留原表中的全部选项，“{name}”使用单选（select）字段，未启用 Notion 状态（status）字段。")
             conversion = {"kind": property_type, "source_columns": [name], "name": name}
 
         properties.append(property_spec)
@@ -711,9 +711,9 @@ def assess_database_suitability(
             risks.append({"code": code, "message": message})
 
     if parsed.issues:
-        add("html_repaired", "表格 HTML 存在不规则结构，转换器已尽力修复或补齐。")
+        add("html_repaired", "原表的 HTML 结构不完整或不规则。已自动调整，请核对行列是否对齐。")
     if header_rows > 1:
-        add("multi_row_header", "多行表头已扁平化为数据库字段名，字段含义可能需要人工核对。")
+        add("multi_row_header", "多行表头已合并为字段名，请核对各字段与原表列的对应关系。")
     if header_rows > 1 and any(
         anchor.row <= header_rows and (anchor.cell.rowspan > 1 or anchor.cell.colspan > 1)
         for anchor in parsed.anchors
@@ -732,7 +732,7 @@ def assess_database_suitability(
         )
     ]
     if body_merges:
-        add("merged_body_cells", "数据区合并单元格已展开；只有原锚点保留内容，其余格为空。")
+        add("merged_body_cells", "数据区的合并单元格已拆分。原值仅保留在左上角，其他单元格留空。")
     physical_width = len(parsed.rows[0]) if parsed.rows else 0
     if any(
         anchor.row > header_rows
@@ -741,9 +741,9 @@ def assess_database_suitability(
         and physical_width > 1
         for anchor in parsed.anchors
     ):
-        add("section_rows", "表内分组标题行会作为普通数据库记录保留，列关系可能不直观。")
+        add("section_rows", "分组标题将作为普通记录导入，数据库不会自动按这些标题分组。")
     if any(column.get("normalization_reason") for column in columns):
-        add("normalized_headers", "空白或重复表头已生成唯一字段名。")
+        add("normalized_headers", "已为空白或重复的表头生成唯一字段名，请核对字段名称。")
     if not records:
         add("no_data_records", "源表没有非空数据行，将只创建数据库结构。")
     title_name = next(prop["name"] for prop in properties if prop["type"] == "title")
@@ -752,7 +752,7 @@ def assess_database_suitability(
         and any(value.strip() for value in record["original_values"].values())
         for record in records
     ):
-        add("empty_title_values", "部分记录的标题字段为空，Notion 中可能显示为无标题。")
+        add("empty_title_values", "部分记录的标题为空，在 Notion 中可能显示为“无标题”。")
 
     requires_confirmation = bool(risks)
     return {
@@ -761,7 +761,7 @@ def assess_database_suitability(
         "can_force_continue": True,
         "decision": "ask_before_write" if requires_confirmation else "proceed",
         "message": (
-            "该表结构不完全适合数据库，继续后会按尽力转换和文本降级策略写入。是否仍要生成数据库？"
+            "请先核对表格转换提示。无法确定类型的字段将按文本保留。是否继续创建 Notion 数据库？"
             if requires_confirmation
             else "该表可直接转换为数据库。"
         ),
@@ -879,7 +879,7 @@ def build_plan(
         ),
     }
     if parsed.merges:
-        warnings.append("HTML rowspan/colspan 已按物理网格解析；跨行单元格仅在左上角保留源值。")
+        warnings.append("已按原表的行列位置展开合并单元格，原值仅保留在合并区域的左上角。")
     plan: dict[str, Any] = {
         "format": PLAN_FORMAT,
         "database_name": logical_database_name,

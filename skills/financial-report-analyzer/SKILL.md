@@ -50,7 +50,7 @@ Before running the parser, ask the user:
 
 Wait for the user to confirm before proceeding. Do not run the parser without explicit user confirmation.
 
-**Important:** Before starting, tell the user that SoMark will parse the document to preserve the full table structure and footnotes — ensuring financial figures are extracted accurately from even complex multi-page financial statements. The parser can also be configured to control output formats, element rendering behavior, and document parsing features, which is useful for complex financial tables and image-heavy reports.
+Before starting, briefly explain in the user’s language that you will use SoMark to extract financial tables and their accompanying notes for analysis.
 
 **API concurrency limit:** For the same SoMark login or API key, do not run multiple parsing script invocations concurrently. Wait until the current invocation finishes and the parsed outputs are available before starting another invocation with the same login or key.
 

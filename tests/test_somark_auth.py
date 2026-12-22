@@ -336,6 +336,47 @@ class LoginTest(AuthTest):
             self.connect()
 
 
+class CommandMessageTest(AuthTest):
+    def test_status_guidance_preserves_ready_marker_and_json(self):
+        for lang, hint in (("zh", "登录"), ("en", "Log in")):
+            os.environ["SOMARK_LANG"] = lang
+            with self.subTest(lang=lang), contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(somark_auth.main(["status"]), 1)
+                self.assertTrue(output.getvalue().startswith("Not ready\n"))
+                self.assertIn(hint, output.getvalue())
+                self.assertIn("SOMARK_API_KEY", output.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(somark_auth.main(["status", "--output", "json"]), 1)
+                self.assertEqual(json.loads(output.getvalue())["credential"], "none")
+
+    def test_login_shows_verification_steps_and_keeps_fields(self):
+        for lang, hint in (("zh", "核对验证码"), ("en", "code in your browser")):
+            os.environ["SOMARK_LANG"] = lang
+            with self.subTest(lang=lang):
+                output = self.login()
+                self.assertIn("verification_code=ABCD-EFGH", output)
+                self.assertIn(f"verification_uri={self.server.url}/authorize", output)
+                self.assertIn(hint, output)
+
+    def test_http_errors_include_status_and_action_without_response_body(self):
+        for status, hint in ((302, "重定向"), (400, "参数"), (403, "权限"), (429, "频繁"), (503, "稍后重试")):
+            with self.subTest(status=status):
+                message = str(somark_auth._failure(status, '{"message":"private detail"}'))
+                self.assertIn(str(status), message)
+                self.assertIn(hint, message)
+                self.assertNotIn("private detail", message)
+
+    def test_image_cli_reports_missing_input_without_traceback(self):
+        cli = ROOT / "skills/image-parser/image_parser.py"
+        result = subprocess.run(
+            [sys.executable, str(cli), "-f", str(self.home / "missing.png"), "-o", str(self.home / "out")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("missing.png", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+
 class CredentialTest(AuthTest):
     def test_without_a_credential_a_script_exits_with_its_own_code(self):
         with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()) as output:
@@ -559,8 +600,13 @@ class UsageTest(AuthTest):
         self.assertEqual(sent["headers"]["Authorization"], "Bearer access-1")
         self.assertEqual(sent["body"], b"project_id=prj_1")
         self.assertIn("已删除或未归属", output.getvalue())
-        self.assertIn("Used Pages: 3\n", output.getvalue())
-        self.assertIn("Dashboard: https://somark.cn/workbench\n", output.getvalue())
+        self.assertIn("已用页数：3\n", output.getvalue())
+        self.assertIn("工作台：https://somark.cn/workbench\n", output.getvalue())
+        os.environ["SOMARK_LANG"] = "en"
+        with contextlib.redirect_stdout(io.StringIO()) as english:
+            self.assertEqual(somark_auth.main(["usage"]), 0)
+        self.assertIn("Used Pages: 3\n", english.getvalue())
+        self.assertIn("Dashboard: https://somark.cn/workbench\n", english.getvalue())
 
     def test_refuses_bad_dates_before_sending(self):
         for arguments in (["--start-date", "2026-02-30"], ["--start-date", "2026-12-10", "--end-date", "2026-11-11"]):

@@ -152,14 +152,14 @@ def _logout_command() -> str:
 
 
 # How to go on without a login: a clause that follows "或" in Chinese, a sentence in English.
-_API_KEY_ZH = "改用环境变量 SOMARK_API_KEY"
-_API_KEY_EN = "Or set the SOMARK_API_KEY environment variable instead."
+_API_KEY_ZH = "设置环境变量 SOMARK_API_KEY"
+_API_KEY_EN = "Alternatively, set the SOMARK_API_KEY environment variable."
 
 
 def _expired_message() -> str:
     return _tr(
-        f"应用授权已失效，请重新登录：{_login_command()}",
-        f"The application authorization is no longer valid. Log in again: {_login_command()}",
+        f"应用授权已失效。请重新登录。\n  {_login_command()}",
+        f"Your session is no longer valid. Log in again.\n  {_login_command()}",
     )
 
 
@@ -218,7 +218,10 @@ def _auth_origin(site: str) -> str:
         return SITE_ORIGINS[site]
     parts = _split(override)
     if not parts or not (parts.scheme == "https" or _is_loopback(override)):
-        raise AuthError("SOMARK_AUTH_ORIGIN must be https, or http on a loopback host")
+        raise AuthError(_tr(
+            "请将 SOMARK_AUTH_ORIGIN 设为 https:// 地址。仅本机回环地址支持 HTTP。",
+            "Set SOMARK_AUTH_ORIGIN to an https:// URL. HTTP is allowed only for loopback addresses.",
+        ))
     return f"{parts.scheme}://{parts.netloc}"
 
 
@@ -240,7 +243,7 @@ _strict = urllib.request.build_opener(_NoRedirect)
 
 def _check_size(size: int, limit: int) -> None:
     if size > limit:
-        raise AuthError(_tr(f"SoMark 响应超过 {limit} 字节限制", f"SoMark response exceeds {limit} bytes"))
+        raise AuthError(_tr(f"响应大小超过 {limit:,} 字节，已停止读取。请检查服务地址或减少单次请求的内容。", f"Response exceeds {limit:,} bytes. Check the service URL or reduce the request size."))
 
 
 def _read_limited(response: Any, limit: int) -> bytes:
@@ -260,7 +263,7 @@ async def _response_text(response: Any) -> str:
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise AuthError(_tr("SoMark 响应不是 UTF-8", "Invalid UTF-8 response from SoMark")) from None
+        raise AuthError(_tr("无法以 UTF-8 解码响应。请检查服务地址和响应编码。", "Could not decode the response as UTF-8. Check the service URL and response encoding.")) from None
 
 
 def _post_json(url: str, body: dict[str, str]) -> tuple[int, Any, int]:
@@ -380,8 +383,8 @@ def _open_keyring() -> Any:
         install = f'"{sys.executable}" -m pip install keyring'
         raise AuthError(
             _tr(
-                f"缺少 Python 包 keyring，无法保存登录。请先安装：{install}；或{_API_KEY_ZH}",
-                f"The Python package keyring is needed to store a login. Install it: {install}. {_API_KEY_EN}",
+                f"缺少 keyring，无法保存登录信息。请安装后重新登录。\n  {install}\n也可{_API_KEY_ZH}。",
+                f"Install keyring to save your session, then log in again.\n  {install}\n{_API_KEY_EN}",
             )
         ) from None
     try:
@@ -395,8 +398,8 @@ def _open_keyring() -> Any:
     if not usable:
         raise AuthError(
             _tr(
-                f"系统凭据库不可用，请{_API_KEY_ZH}",
-                f"The system credential store is unavailable. {_API_KEY_EN}",
+                f"系统凭据库不可用。请检查凭据库是否已解锁，或{_API_KEY_ZH}。",
+                f"Check that the system credential store is available and unlocked. {_API_KEY_EN}",
             )
         )
     return backend
@@ -428,7 +431,7 @@ def _with_store(action: Callable[[Any, str], Any], site: str) -> Any:
     try:
         return action(backend, f"{_STORAGE_SITES[site]}:{CLIENT_ID}")
     except Exception as exc:
-        base = _tr("系统凭据库不可用", "The system credential store is unavailable")
+        base = _tr("无法访问系统凭据库，请检查访问权限", "Cannot access the system credential store. Check its permissions")
         raise AuthError(f"{base}: {exc}" if str(exc).strip() else base) from None
 
 
@@ -522,8 +525,8 @@ def _warn_held_env() -> None:
     if names:
         print(
             _tr(
-                f"这些环境变量里原来的值已停用，修改或删除后才会重新生效：{names}",
-                f"The previous values of these environment variables are now ignored. Change or unset them to use them again: {names}",
+                f"已忽略以下环境变量的原值：{names}。如需继续使用，请更新其值。",
+                f"Previous values ignored for {names}. Set new values to use these variables again.",
             )
         )
 
@@ -612,14 +615,14 @@ def _check_oxr_upload(path: str | Path) -> None:
     file = Path(path)
     suffix = file.suffix.lower()
     other = _tr(
-        f"如需使用 SoMark 官方 API，请运行以下命令登录：{_login_command()}",
-        f"To parse it, log in and use the official API: {_login_command()}",
+        f"如需切换至 SoMark 官方 API，请登录。\n  {_login_command()}",
+        f"To switch to the official SoMark API, log in.\n  {_login_command()}",
     )
     if suffix not in OXR_SUFFIXES:
         raise UploadRefused(
             _tr(
-                f"OXR 免费服务不支持 {suffix or '没有扩展名的'} 文件，只支持 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP。{other}",
-                f"The free tier does not take {suffix or 'files without an extension'}; only PDF, PNG, JPG, JPEG, BMP, TIF, TIFF and WebP. {other}",
+                f"文件未上传。OXR 免费服务不支持此格式（{suffix or '无扩展名'}）。请使用 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF 或 WebP。{other}",
+                f"File not uploaded. Free OXR does not support {suffix or 'files without an extension'}. Use PDF, PNG, JPG, JPEG, BMP, TIF, TIFF or WebP. {other}",
             )
         )
     size = file.stat().st_size
@@ -627,7 +630,7 @@ def _check_oxr_upload(path: str | Path) -> None:
         raise UploadRefused(
             _tr(
                 f"文件大小为 {size / 1048576:.2f} MB，超过 OXR 免费服务的 10 MB 限制，未上传。{other}",
-                f"The free tier takes files up to 10 MB; this one is {size / 1048576:.2f} MB and was not uploaded. {other}",
+                f"File not uploaded. The file size ({size / 1048576:.2f} MB) exceeds the 10 MB limit for free OXR. {other}",
             )
         )
     if suffix != ".pdf":
@@ -637,14 +640,14 @@ def _check_oxr_upload(path: str | Path) -> None:
         raise UploadRefused(
             _tr(
                 f"OXR 免费服务仅支持 20 页以内的 PDF。无法确认当前文件页数，未上传。{other}",
-                f"The free tier takes up to 20 pages per file, and the page count of this PDF could not be read. It was not uploaded. {other}",
+                f"PDF not uploaded. The page count could not be verified against the 20-page limit for free OXR. {other}",
             )
         )
     if pages > OXR_MAX_PAGES:
         raise UploadRefused(
             _tr(
                 f"该 PDF 共 {pages} 页，超过 OXR 免费服务的 20 页限制，未上传。{other}",
-                f"The free tier takes up to 20 pages per file; this PDF has {pages}. It was not uploaded. {other}",
+                f"PDF not uploaded. This PDF has {pages} pages, exceeding the 20-page limit for free OXR. {other}",
             )
         )
 
@@ -661,8 +664,8 @@ def _locked(site: str) -> Iterator[None]:
     def timed_out() -> TemporaryError:
         return TemporaryError(
             _tr(
-                "等待其他进程续期应用授权超时，请稍后重试",
-                "Timed out waiting for another process to renew the application authorization. Try again later.",
+                "其他进程正在更新登录信息，等待超时。请稍后重试。",
+                "Timed out waiting for another process to update the session. Try again later.",
             )
         )
 
@@ -730,8 +733,8 @@ def _refresh(session: dict[str, Any]) -> dict[str, Any]:
         if status == 0 or status == 429 or status >= 500:
             raise TemporaryError(
                 _tr(
-                    "暂时无法连接授权服务续期应用授权，请稍后重试",
-                    "Could not reach the authorization service to renew the application authorization. Try again later.",
+                    "暂时无法续期应用授权。请稍后重试。",
+                    "Could not renew the session. Try again later.",
                 )
             )
         if status != 200:
@@ -739,8 +742,8 @@ def _refresh(session: dict[str, Any]) -> dict[str, Any]:
             if reason == "client_disabled":
                 raise LoginRequired(
                     _tr(
-                        f"应用 {CLIENT_ID} 已被停用，暂时无法续期。请稍后再试，或{_API_KEY_ZH}",
-                        f"The application {CLIENT_ID} is disabled and cannot be renewed right now. Try again later. {_API_KEY_EN}",
+                        f"应用 {CLIENT_ID} 已停用，无法续期。请联系管理员，或{_API_KEY_ZH}。",
+                        f"Application {CLIENT_ID} is disabled. Contact your administrator. {_API_KEY_EN}",
                     )
                 )
             ended = _why_ended(reason)
@@ -767,20 +770,20 @@ def _why_ended(reason: str) -> str | None:
     again = _login_command()
     messages = {
         "refresh_token_reused": (
-            f"应用授权已被服务端撤销（刷新令牌被重复使用），请重新登录：{again}",
-            f"The application authorization was revoked by the server (refresh token reuse). Log in again: {again}",
+            f"检测到刷新令牌重复使用，服务端已撤销授权。请重新登录。\n  {again}",
+            f"The server revoked this session because its refresh token was reused. Log in again.\n  {again}",
         ),
         "session_revoked": (
-            f"应用授权已被撤销（可能在工作台撤销或修改了密码），请重新登录：{again}",
-            f"The application authorization was revoked (in the workbench or by a password change). Log in again: {again}",
+            f"应用授权已撤销。请重新登录。\n  {again}",
+            f"This session was revoked. Log in again.\n  {again}",
         ),
         "session_expired": (
-            f"应用授权已到期（最长 30 天），请重新登录：{again}",
-            f"The application authorization has expired (30-day limit). Log in again: {again}",
+            f"应用授权已到期，有效期最长为 30 天。请重新登录。\n  {again}",
+            f"Your session has expired (30-day limit). Log in again.\n  {again}",
         ),
         "project_unavailable": (
-            f"授权的项目已不可用（可能已被删除），请重新登录并选择项目：{again}",
-            f"The authorized project is no longer available. Log in again and choose a project: {again}",
+            f"当前授权项目不可用。请重新登录并选择可用项目。\n  {again}",
+            f"The authorized project is unavailable. Log in again and select an available project.\n  {again}",
         ),
     }
     return _tr(*messages[reason]) if reason in messages else None
@@ -830,21 +833,21 @@ def connect(base_url: str | None = None, api_key: str | None = None) -> "Connect
             raise AuthError(problem)
         if target != configured:
             raise AuthError(_tr(
-                "请先核对并配置私有部署地址（use private --url 或 SOMARK_BASE_URL），不能用 --base-url 临时切换。",
-                "Configure the trusted private URL with use private --url or SOMARK_BASE_URL first.",
+                "请先通过 use private --url 或 SOMARK_BASE_URL 配置可信的私有化部署地址。仅指定 --base-url 无法切换服务。",
+                "Set the trusted private URL using use private --url or SOMARK_BASE_URL first. The --base-url option alone cannot switch services.",
             ))
         key = _env("SOMARK_PRIVATE_API_KEY")
         if explicit_key or (not key and _env("SOMARK_API_KEY")):
             raise AuthError(_tr(
-                "私有部署不使用官方 Key。请改设 SOMARK_PRIVATE_API_KEY，无需密钥时请取消 SOMARK_API_KEY。",
-                "Use SOMARK_PRIVATE_API_KEY for private deployments. For keyless access unset SOMARK_API_KEY.",
+                "私有化部署请使用 SOMARK_PRIVATE_API_KEY。如已指定 --api-key，请移除该参数。免密访问请清除 SOMARK_API_KEY 和 SOMARK_PRIVATE_API_KEY。",
+                "Use SOMARK_PRIVATE_API_KEY for private deployments and omit --api-key. For keyless access, unset both SOMARK_API_KEY and SOMARK_PRIVATE_API_KEY.",
             ))
         return Connection(target, api_key=key or None, tier="private")
 
     # Integration and login origins may use their own session, never the official environment key.
     if explicit_key:
         if target and not (_is_official(target) or _is_loopback(target)):
-            raise AuthError(_tr("此地址不接受官方 API Key", "Not an official API key destination"))
+            raise AuthError(_tr("无法向该地址发送官方 API Key。请检查 API 地址。", "Cannot send an official API key to this address. Check the API URL."))
         return Connection(target or DEFAULT_BASE_URL, api_key=explicit_key)
     key = _env("SOMARK_API_KEY") if not target or _is_official(target) else ""
     if configured and not _is_official(configured):
@@ -854,26 +857,26 @@ def connect(base_url: str | None = None, api_key: str | None = None) -> "Connect
     if use == "session" and session and target and not _same_origin(target, session["base_url"]):
         use = "api_key" if key else "none"
         notice = _tr(
-            f"应用授权只发往登录时的地址 {session['base_url']}，这次请求（{target}）不会带上它",
-            f"The application authorization is only sent to {session['base_url']}; this request ({target}) will not carry it.",
+            "请求地址与登录站点不匹配，本次请求未使用应用授权。请核对 API 地址和登录区域。",
+            "The request URL does not match the authorized API. Check the API URL and login region. This request will not use the session.",
         )
     elif use == "session" and session and key:
         notice = _tr(
-            f"使用应用授权 · {DISPLAY_NAME} · 项目 {session['project_name']}\n"
-            f"本机另有 API Key（{_mask(key)}），配置更早，本次未使用。",
+            f"本次使用 {DISPLAY_NAME} 应用授权，项目为「{session['project_name']}」。\n"
+            f"API Key（{_mask(key)}）配置时间较早，未使用。",
             f"Using application authorization · {DISPLAY_NAME} · project {session['project_name']}\n"
             f"An older API key ({_mask(key)}) is present and was not used.",
         )
     elif use == "api_key" and session:
         notice = _tr(
-            f"使用 API Key（{_mask(key)}）。用量记在这个 API Key 的项目。\n"
-            f"本机另有应用授权（项目 {session['project_name']}），配置更早，本次未使用。\n"
-            f"要改回应用授权，请重新登录：{_login_command()}\n"
-            f"不再需要应用授权时，运行下面的命令撤销：{_logout_command()}",
+            f"本次使用 API Key（{_mask(key)}），用量计入该密钥所属项目。\n"
+            f"项目「{session['project_name']}」的应用授权配置时间较早，未使用。\n"
+            f"如需改用应用授权，请重新登录。\n  {_login_command()}\n"
+            f"如需撤销应用授权，请退出登录。\n  {_logout_command()}",
             f"Using API key ({_mask(key)}). Usage is attributed to the API key's project.\n"
-            f"An older application authorization (project {session['project_name']}) is present and was not used.\n"
-            f"To switch back, log in again: {_login_command()}\n"
-            f"If you no longer need it, revoke it: {_logout_command()}",
+            f"The older authorization for project {session['project_name']} is inactive.\n"
+            f"To use the application authorization, log in again.\n  {_login_command()}\n"
+            f"To revoke the authorization, log out.\n  {_logout_command()}",
         )
     if notice:
         _print_error(notice)
@@ -884,8 +887,8 @@ def connect(base_url: str | None = None, api_key: str | None = None) -> "Connect
         return Connection(target or DEFAULT_BASE_URL, api_key=key)
     raise LoginRequired(
         _tr(
-            f"尚未登录 SoMark。请运行下面的命令，在浏览器里完成授权后重试：\n  {_login_command()}",
-            f"Not logged in to SoMark. Run this command, approve in the browser, then try again:\n  {_login_command()}",
+            f"尚未登录 SoMark。请运行以下命令，在浏览器中完成授权后重试。\n  {_login_command()}",
+            f"Sign in to SoMark with the following command. Approve the request in your browser, then try again.\n  {_login_command()}",
         )
     )
 
@@ -903,7 +906,8 @@ def exit_on_error() -> Iterator[None]:
     """For scripts: an explanation instead of a traceback. Exits with EXIT_LOGIN_REQUIRED when a login is needed."""
     try:
         yield
-    except (AuthError, TemporaryError) as exc:
+    except (RuntimeError, ValueError, FileNotFoundError, PermissionError) as exc:
+        # Parser validation and task errors are raised before or after authorization.
         _print_error(_tr(f"错误：{exc}", f"Error: {exc}"))
         raise SystemExit(EXIT_LOGIN_REQUIRED if isinstance(exc, LoginRequired) else 1) from None
 
@@ -966,7 +970,7 @@ class Connection:
                 raise _failure(status, body)
             payload = _json(body)
             if not isinstance(payload, dict) or not payload:
-                raise RuntimeError(_tr("SoMark 响应不是合法 JSON", "SoMark returned invalid JSON"))
+                raise RuntimeError(_tr("解析服务未返回有效的 JSON 对象。请检查 API 地址和服务状态。", "The service did not return a valid JSON object. Check the API URL and service status."))
             return payload
 
     def request(
@@ -1052,15 +1056,15 @@ def _hint(payload: Any) -> str | None:
     """What the user can do about a credential the API refused."""
     hints = {
         "key_without_project": (
-            "这个 API Key 还没有绑定项目，请到工作台为它选择项目后重试",
+            "API Key 尚未绑定项目。请在工作台为该密钥绑定项目后重试。",
             "This API key is not bound to a project. Choose a project for it in the workbench, then retry.",
         ),
         "project_unavailable": (
-            "凭证所属的项目已不可用（可能已删除），请换一个 Key，或重新登录并选择项目",
+            "当前凭据所属项目不可用。请更换 API Key，或重新登录并选择可用项目。",
             "The credential's project is no longer available. Use another key, or log in again and choose a project.",
         ),
         "multiple_credentials": (
-            "一次请求只能使用一种凭证（API Key 或应用授权）",
+            "请求包含多种凭据。请仅使用 API Key 或应用授权中的一种。",
             "A request can carry only one credential (API key or application authorization).",
         ),
     }
@@ -1068,18 +1072,37 @@ def _hint(payload: Any) -> str | None:
     return _tr(*hints[reason]) if reason in hints else None
 
 
+def http_error_message(status: int) -> str:
+    """Show an action for the HTTP status without exposing the response body."""
+    if status == 429:
+        action = _tr("请求过于频繁，请稍后重试。", "Too many requests. Try again later.")
+    elif status >= 500:
+        action = _tr("服务暂时不可用，请稍后重试。", "Service unavailable. Try again later.")
+    elif status in (401, 403):
+        action = _tr("请检查登录状态、API Key 和项目权限。", "Check your login, API key and project permissions.")
+    elif 300 <= status < 400:
+        action = _tr("未跟随重定向，请检查 API 地址。", "Redirect blocked. Check the API URL.")
+    elif status == 400:
+        action = _tr("请检查请求参数。", "Check the request parameters.")
+    elif status == 413:
+        action = _tr("请求内容过大，请压缩或拆分文件后重试。", "Request too large. Compress or split the file and try again.")
+    else:
+        action = _tr("请核对 API 地址和请求参数。", "Check the API URL and request parameters.")
+    return _tr(f"SoMark 请求失败（HTTP {status}）。{action}", f"SoMark request failed (HTTP {status}). {action}")
+
+
 def _failure(status: int, body: str) -> Exception:
     hint = _hint(_json(body))
     if hint:
         return AuthError(hint)
-    message = _tr(f"SoMark 请求失败 [{status}]", f"SoMark request failed [{status}]")
+    message = http_error_message(status)
     return TemporaryError(message) if status == 429 or status >= 500 else RuntimeError(message)
 
 
 # ---------------------------------------------------------------- commands
 
 def _abnormal(detail: str = "") -> AuthError:
-    base = _tr("授权服务返回异常", "The authorization service returned an unexpected response")
+    base = _tr("授权服务响应异常，请稍后重试", "Unexpected authorization response. Try again later")
     return AuthError(f"{base} ({detail})" if detail else base)
 
 
@@ -1142,7 +1165,7 @@ def _request_approval(origin: str, label: str | None, device_id: str | None = No
         # A backend from before device_id refuses the field. Without it, every login adds an authorization.
         status, payload, _ = _post_json(url, body)
     if status == 0:
-        raise AuthError(_tr(f"无法连接授权服务 {origin}", f"Could not reach the authorization service at {origin}"))
+        raise AuthError(_tr(f"无法连接授权服务（{origin}）。请检查网络连接后重试。", f"Could not reach the authorization service at {origin}. Check your network connection and try again."))
     created = _data(payload)
     if status != 200 or created is None:
         detail = [f"HTTP {status}" if status != 200 else "", _message(payload)[:200]]
@@ -1160,8 +1183,8 @@ def _request_approval(origin: str, label: str | None, device_id: str | None = No
 
 
 def _wait_for_approval(origin: str, created: dict[str, Any]) -> dict[str, Any]:
-    again = _tr("请重新登录", "Log in again.")
-    expired = AuthError(_tr(f"授权已过期，{again}", f"Authorization expired. {again}"))
+    again = _tr("请重新运行登录命令。", "Run the login command again.")
+    expired = AuthError(_tr(f"授权请求已过期。{again}", f"Authorization expired. {again}"))
     interval = _whole(created.get("interval")) or 5
     deadline = time.monotonic() + (_whole(created.get("expires_in")) or 600)
     body = {"client_id": CLIENT_ID, "device_code": created["device_code"]}
@@ -1172,13 +1195,13 @@ def _wait_for_approval(origin: str, created: dict[str, Any]) -> dict[str, Any]:
             time.sleep(max(1, retry_after or interval))
             continue
         if status == 403 or reason == "access_denied":
-            raise AuthError(_tr(f"授权被取消，{again}", f"Authorization was cancelled. {again}"))
+            raise AuthError(_tr(f"授权已取消。{again}", f"Authorization was cancelled. {again}"))
         if status == 410 or reason == "expired_token":
             raise expired
         if status == 409:
-            raise AuthError(_tr(f"授权已失效，{again}", f"Authorization is no longer valid. {again}"))
+            raise AuthError(_tr(f"授权请求已失效。{again}", f"Authorization is no longer valid. {again}"))
         if status == 404:
-            raise AuthError(_tr(f"授权请求无效，{again}", f"The authorization request is invalid. {again}"))
+            raise AuthError(_tr(f"授权请求无效。{again}", f"The authorization request is invalid. {again}"))
         if status == 0 or status >= 500:
             time.sleep(interval)
             continue
@@ -1197,7 +1220,7 @@ def _session_from(origin: str, site: str, data: dict[str, Any]) -> dict[str, Any
         # The site still runs the old flow. A key obtained this way is refused, not saved.
         raise AuthError(
             _tr(
-                f"当前站点尚未开通项目授权，请{_API_KEY_ZH}",
+                f"当前站点尚未开通项目授权。请{_API_KEY_ZH}。",
                 f"Project authorization is not available on this site yet. {_API_KEY_EN}",
             )
         )
@@ -1264,7 +1287,7 @@ def login(region: str | None = None, open_browser: bool = True, device_label: st
             other = "global" if region == "cn" else "cn"
             print(
                 _tr(
-                    f"按本机语言选择站点 {SITE_ORIGINS[region]}。要使用 {SITE_ORIGINS[other]}，请加参数 --region {other}",
+                    f"已根据系统语言选择 {SITE_ORIGINS[region]}。如需登录 {SITE_ORIGINS[other]}，请指定 --region {other}。",
                     f"Using {SITE_ORIGINS[region]}, chosen from this machine's language. "
                     f"For {SITE_ORIGINS[other]}, add --region {other}",
                 )
@@ -1286,7 +1309,10 @@ def login(region: str | None = None, open_browser: bool = True, device_label: st
     created = _request_approval(origin, label, _device_id())
     print(f"verification_code={created['verification_code']}")
     print(f"verification_uri={created['verification_uri']}")
-    print("waiting for browser approval", flush=True)
+    print(_tr(
+        "请在浏览器中核对验证码，确认一致后选择项目并授权。",
+        "Check that the code in your browser matches the one above, then select a project and approve access.",
+    ), flush=True)
     if open_browser:
         with contextlib.suppress(Exception):  # The link above works in any browser.
             webbrowser.open(created["verification_uri"])
@@ -1316,15 +1342,15 @@ def login(region: str | None = None, open_browser: bool = True, device_label: st
     if key:
         print(
             _tr(
-                f"本机还留着 API Key（{_mask(key)}），这次不会用它。之后的解析会计到「{DISPLAY_NAME}」，不会计到 API Key。",
-                f"An API key ({_mask(key)}) is still on this machine and will not be used. "
-                f'Usage will be attributed to "{DISPLAY_NAME}", not to the API key.',
+                f"当前使用 {DISPLAY_NAME} 应用授权，用量计入所选项目。本次未使用 API Key（{_mask(key)}）。",
+                f"Usage for {DISPLAY_NAME} will count toward the selected project. "
+                f"API key ({_mask(key)}) was not used."
             )
         )
     if not all([_revoke(old) for old in replaced]):
         print(
             _tr(
-                "上一条应用授权未能在服务端撤销，请到工作台撤销",
+                "无法确认原应用授权是否已撤销。请在工作台检查并撤销原授权。",
                 "The previous application authorization could not be revoked on the server. Revoke it in the workbench.",
             )
         )
@@ -1351,7 +1377,7 @@ def _keep(session: dict[str, Any]) -> list[dict[str, Any]]:
         # The server already issued this session, but nothing on this machine can use it.
         raise AuthError(
             _tr(
-                f"授权已完成，但无法保存到系统凭据库。请到工作台撤销这次授权，或{_API_KEY_ZH}。",
+                f"授权已完成，但登录信息未能保存到系统凭据库。请在工作台撤销本次授权。如需使用 API Key，请{_API_KEY_ZH}。",
                 "Authorization completed, but it could not be saved to the system credential store. "
                 f"Revoke it in the workbench. {_API_KEY_EN}",
             )
@@ -1368,15 +1394,15 @@ def logout() -> None:
                 if session and not _revoke(session):
                     print(
                         _tr(
-                            "服务端撤销未确认，请到工作台撤销",
-                            "Server-side revocation was not confirmed. Revoke it in the workbench.",
+                            "无法确认服务端是否已撤销授权。请在工作台检查授权状态，必要时手动撤销。",
+                            "Could not confirm revocation. Check the authorization in the workbench and revoke it if still active.",
                         )
                     )
                 _delete(site)
         except (AuthError, TemporaryError):
             print(
                 _tr(
-                    "本机凭据库里的会话记录没能删除，之后不会再使用它",
+                    "无法删除系统凭据库中的登录记录。已停用该记录，请检查凭据库访问权限。",
                     "The session could not be removed from the system credential store. It will not be used again.",
                 )
             )
@@ -1386,20 +1412,20 @@ def logout() -> None:
         _set_base_url(None)
     print(_tr("已退出登录", "Logged out"))
     if saved:
-        print(_tr(f"use 选择的地址（{saved}）已清除", f"The address chosen with use ({saved}) was cleared."))
+        print(_tr("已清除通过 use 命令设置的服务地址。", "Cleared the service URL set with the use command."))
     configured, source = _configured_base_url()
     if configured:
         print(
             _tr(
-                f"环境变量 {source}（{configured}）仍然生效，之后的请求发往那里",
-                f"The {source} environment variable ({configured}) is still set; later requests go there.",
+                f"后续请求仍使用环境变量 {source} 指定的服务地址。如需停用，请清除该变量。",
+                f"Requests still use the service URL set by {source}. Unset this variable to stop using that URL.",
             )
         )
     if _env("SOMARK_API_KEY"):
         print(
             _tr(
-                "环境变量 SOMARK_API_KEY 仍然生效，之后的请求会使用它",
-                "The SOMARK_API_KEY environment variable is still set and will be used by later requests.",
+                "退出登录不会清除 SOMARK_API_KEY。如需停用该密钥，请清除该环境变量。",
+                "Logging out leaves SOMARK_API_KEY set. Unset it to stop using this key.",
             )
         )
 
@@ -1412,20 +1438,20 @@ def _tier_lines(tier: str, url: str, source: str) -> tuple[bool, list[str]]:
             _tr("服务模式：oxr（OXR 免费服务，无需登录）", "Tier: oxr (free tier, no login)"),
             _tr(f"地址：{url}{where}", f"Address: {url}{where}"),
             _tr(
-                "限制：每个文件最大 10 MB、最多 20 页；只支持 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP",
+                "每个文件不超过 10 MB 和 20 页。支持的格式包括 PDF、PNG、JPG、JPEG、BMP、TIF、TIFF、WebP",
                 "Limits: up to 10 MB and 20 pages per file; PDF, PNG, JPG, JPEG, BMP, TIF, TIFF and WebP only",
             ),
         ]
     problem = _private_url_problem(url)
     key = _env("SOMARK_PRIVATE_API_KEY")
     if not problem and not key and _env("SOMARK_API_KEY"):
-        problem = _tr("私有部署请改用 SOMARK_PRIVATE_API_KEY", "Use SOMARK_PRIVATE_API_KEY for private deployments")
+        problem = _tr("私有化部署请配置 SOMARK_PRIVATE_API_KEY。免密访问请清除 SOMARK_API_KEY。", "Set SOMARK_PRIVATE_API_KEY for private access or unset SOMARK_API_KEY for keyless access.")
     lines = [
         _tr("服务模式：private（私有化部署）", "Tier: private (private deployment)"),
         problem or _tr(f"地址：{url}{where}", f"Address: {url}{where}"),
         _tr(f"API Key：{_mask(key)}，来自环境变量 SOMARK_PRIVATE_API_KEY", f"API key: {_mask(key)}, from SOMARK_PRIVATE_API_KEY")
         if key
-        else _tr("API Key：未设置（不带 Key 请求）", "API key: none (requests carry no key)"),
+        else _tr("API Key：未配置，请求将不携带密钥", "API key: none (requests carry no key)"),
     ]
     return problem is None, lines
 
@@ -1481,6 +1507,12 @@ def status(output: str = "text") -> bool:
         return _tr("使用中", "in use") if active else _tr("未使用", "unused")
 
     print("Ready" if use != "none" else "Not ready")
+    print(_tr("服务模式：api（SoMark 官方 API）", "Tier: api (official SoMark API)"))
+    if use == "none":
+        print(_tr(
+            f"未检测到有效凭据。请登录 SoMark 或{_API_KEY_ZH}。\n  {_login_command()}",
+            f"No active credentials. Log in to SoMark or set SOMARK_API_KEY.\n  {_login_command()}",
+        ))
     if session:
         at = time.strftime("%Y-%m-%d %H:%M", time.localtime(session["configured_at"]))
         print(
@@ -1512,7 +1544,11 @@ def _usage_filters(project_id: str | None, start_date: str | None, end_date: str
         except ValueError:
             valid = False
         if not valid:
-            raise AuthError(_tr(f"日期必须是存在的 YYYY-MM-DD：{value}", f"Dates must be real YYYY-MM-DD dates: {value}"))
+            option = "--start-date" if name == "start_date" else "--end-date"
+            raise AuthError(_tr(
+                f"{option} 日期无效。请按 YYYY-MM-DD 格式输入有效日期，例如 2026-01-31。",
+                f"Invalid {option}. Enter a valid date in YYYY-MM-DD format, such as 2026-01-31.",
+            ))
     if filters.get("start_date", "") > filters.get("end_date", "9999"):
         raise AuthError(_tr("开始日期不能晚于结束日期", "The start date cannot be after the end date."))
     return filters
@@ -1533,16 +1569,19 @@ def usage(
 
     connection = connect(base_url)
     if connection.tier == "oxr":
-        raise AuthError(_tr("当前服务模式（oxr）不支持用量查询。", "The free tier (oxr) has no usage query."))
+        raise AuthError(_tr(
+            "当前服务模式（oxr）不支持用量查询。如需查询官方 API 用量，请先登录。",
+            "Free OXR (oxr) does not support usage queries. Log in to view official API usage.",
+        ))
     try:
         payload = _json(connection.request("/usage", build_body, AUTH_TIMEOUT))
     except urllib.error.HTTPError as exc:
         raise _failure(exc.code, exc.read().decode("utf-8", "replace")) from None
     except urllib.error.URLError as exc:
-        raise TemporaryError(_tr(f"无法连接 SoMark：{exc.reason}", f"Could not reach SoMark: {exc.reason}")) from None
+        raise TemporaryError(_tr(f"无法连接 SoMark，请检查网络连接后重试。原因：{exc.reason}", f"Could not reach SoMark: {exc.reason}")) from None
     data = _data(payload)
     if data is None:
-        message = _message(payload) or _tr("SoMark 返回异常", "SoMark returned an unexpected response")
+        message = _message(payload) or _tr("用量查询响应异常，请稍后重试", "Unexpected usage response. Try again later")
         code = payload.get("code") if isinstance(payload, dict) else None
         raise AuthError(f"{message} (code {code})" if code else message)
     if output == "json":
@@ -1553,25 +1592,29 @@ def usage(
         return f"{value:,}" if isinstance(value, int) else "-"
 
     for label, name in (
-        ("Paid Pages Remaining", "remaining_paid_pages"),
-        ("Free Pages Today", "remaining_free_pages_today"),
-        ("Free Pages This Month", "remaining_free_pages_this_month"),
-        ("Daily Free Limit", "daily_free_limit"),
-        ("Monthly Free Limit", "monthly_free_limit"),
+        (_tr("剩余付费页数", "Paid Pages Remaining"), "remaining_paid_pages"),
+        (_tr("今日剩余免费页数", "Free Pages Remaining Today"), "remaining_free_pages_today"),
+        (_tr("本月剩余免费页数", "Free Pages Remaining This Month"), "remaining_free_pages_this_month"),
+        (_tr("每日免费页数上限", "Daily Free Limit"), "daily_free_limit"),
+        (_tr("每月免费页数上限", "Monthly Free Limit"), "monthly_free_limit"),
     ):
         if data.get(name) is not None:
-            print(f"{label}: {pages(data[name])}")
+            print(f"{label}{_tr('：', ': ')}{pages(data[name])}")
     if data.get("dashboard_url"):
-        print(f"Dashboard: {data['dashboard_url']}")
-    print(_tr("以上是整个账户的余额，不区分项目", "These balances cover the whole account, not a single project."))
+        print(_tr(f"工作台：{data['dashboard_url']}", f"Dashboard: {data['dashboard_url']}"))
+    print(_tr("余额按账户汇总，不受项目和日期筛选条件影响。", "Project and date filters do not affect account balances."))
     block = data.get("usage")
     if not isinstance(block, dict):
         return
     window = block.get("range") if isinstance(block.get("range"), dict) else {}
-    start = window.get("start_date") or _tr("全部历史", "all history")
+    start = window.get("start_date")
     end = window.get("end_date") or _tr("今天", "today")
-    print(f"Usage: {start} .. {end}")
-    print(f"Used Pages: {pages(block.get('consumed_total_pages', block.get('total_pages')))}")
+    if start:
+        print(_tr(f"统计范围：{start} 至 {end}", f"Usage: {start} to {end}"))
+    else:
+        print(_tr(f"统计范围：截至{end}的全部记录", f"Usage: all records through {end}"))
+    total = pages(block.get("consumed_total_pages", block.get("total_pages")))
+    print(_tr(f"已用页数：{total}", f"Used Pages: {total}"))
     for item in block.get("projects") or []:
         if not isinstance(item, dict):
             continue
@@ -1593,7 +1636,7 @@ def use(mode: str | None = None, url: str | None = None) -> None:
         print(f"base_url={configured or '(not set)'}")
         return
     if url is not None and mode != "private":
-        raise AuthError(_tr("--url 只用于 private", "--url is only for private"))
+        raise AuthError(_tr("--url 仅适用于私有化部署。请使用 use private --url 指定地址。", "Use --url only with use private to specify a private deployment URL."))
     target = ""
     if mode == "private":
         target = (url or "").strip().rstrip("/") or (configured if current == "private" else "")
@@ -1601,7 +1644,7 @@ def use(mode: str | None = None, url: str | None = None) -> None:
             raise AuthError(
                 _tr(
                     "请提供私有化部署地址，例如 python somark_auth.py use private --url https://your-host/api/v1",
-                    "Give the private deployment address: use private --url https://your-host/api/v1.",
+                    "Specify the deployment URL, for example python somark_auth.py use private --url https://your-host/api/v1",
                 )
             )
         problem = _private_url_problem(target)
@@ -1620,11 +1663,11 @@ def use(mode: str | None = None, url: str | None = None) -> None:
         if mode == "api" and _choose()[0] == "none":
             raise LoginRequired(
                 _tr(
-                    f"使用 SoMark 官方 API 需要登录或配置 API Key。请运行下面的命令：\n  {_login_command()}\n或{_API_KEY_ZH}",
-                    f"The official API needs a login. Run this command:\n  {_login_command()}\n{_API_KEY_EN}",
+                    f"请运行以下命令登录 SoMark，或{_API_KEY_ZH}。\n  {_login_command()}",
+                    f"Log in to use the official API, or set SOMARK_API_KEY.\n  {_login_command()}",
                 )
             )
-        print(_tr(f"当前服务模式为 {mode}", f"Already using {mode}"))
+        print(_tr(f"当前服务模式为 {mode}。", f"Already using {mode}"))
         print(f"active_mode={mode}")
         return
 
@@ -1640,7 +1683,7 @@ def use(mode: str | None = None, url: str | None = None) -> None:
                 f"Switched to the official API and cleared the previous login. Log in again:\n  {_login_command()}",
             )
         )
-    print(_tr(f"已切换到 {mode}", f"Switched to {mode}"))
+    print(_tr(f"已切换至 {mode} 模式。", f"Switched to {mode}"))
     print(f"active_mode={mode}")
     for line in _tier_lines(mode, *_configured_base_url())[1]:
         print(line)
@@ -1652,28 +1695,49 @@ def main(argv: list[str] | None = None) -> int:
         with contextlib.suppress(AttributeError):
             stream.reconfigure(errors="replace")  # A project name may not fit the console's encoding.
 
-    parser = argparse.ArgumentParser(prog="somark_auth.py", description="SoMark login for skills")
+    parser = argparse.ArgumentParser(
+        prog="somark_auth.py", description=_tr("管理 SoMark 登录、服务模式和用量", "Manage SoMark access, service mode and usage")
+    )
     commands = parser.add_subparsers(dest="command", required=True)
-    login_parser = commands.add_parser("login", help="authorize this machine in the browser")
+    login_parser = commands.add_parser("login", help=_tr("在浏览器中登录并授权本机", "Authorize this device in your browser"))
     login_parser.add_argument(
-        "--region", choices=tuple(SITE_ORIGINS), help="cn: somark.cn, global: somark.ai. Default: by language"
+        "--region", choices=tuple(SITE_ORIGINS),
+        help=_tr("cn 对应 somark.cn，global 对应 somark.ai。默认按系统语言选择",
+                 "Use cn for somark.cn or global for somark.ai. Defaults to the system language."),
     )
-    login_parser.add_argument("--no-open", action="store_true", help="only print the link")
-    login_parser.add_argument("--device-label", help="name shown in the authorization list. Default: this machine's name")
-    status_parser = commands.add_parser("status", help="show which credential is used; exit code 1 when there is none")
-    status_parser.add_argument("--output", choices=["text", "json"], default="text")
-    commands.add_parser("logout", help="revoke the login and delete it from this machine")
-    usage_parser = commands.add_parser("usage", help="remaining pages of the account and pages used per project")
-    usage_parser.add_argument("--project-id", help="limit used pages to this project")
-    usage_parser.add_argument("--start-date", help="YYYY-MM-DD; default: all history")
-    usage_parser.add_argument("--end-date", help="YYYY-MM-DD; default: today")
-    usage_parser.add_argument("--output", choices=["text", "json"], default="text")
-    usage_parser.add_argument("--base-url", help="API address, when an API key belongs to another region")
+    login_parser.add_argument(
+        "--no-open", action="store_true",
+        help=_tr("显示授权链接和验证码，不自动打开浏览器", "Show the link and code without opening a browser"),
+    )
+    login_parser.add_argument(
+        "--device-label", help=_tr("授权列表中的设备名称，默认为本机名称", "Device label in the authorization list. Defaults to the device name."),
+    )
+    status_parser = commands.add_parser(
+        "status", help=_tr("查看当前服务模式和凭据状态", "Show the active service mode and credential status")
+    )
+    commands.add_parser(
+        "logout", help=_tr("撤销应用授权并清除本机保存的服务地址", "Revoke the session and clear the saved service URL")
+    )
+    usage_parser = commands.add_parser("usage", help=_tr("查看账户剩余页数和项目用量", "Show account balances and project usage"))
+    for command in (status_parser, usage_parser):
+        command.add_argument("--output", choices=["text", "json"], default="text", help=_tr("输出格式，默认为 text", "Output format (default: text)"))
+    usage_parser.add_argument("--project-id", help=_tr("仅统计指定项目的用量", "Filter usage by project ID"))
+    usage_parser.add_argument("--start-date", help=_tr("开始日期（YYYY-MM-DD），默认不限", "Start date (YYYY-MM-DD), default: all history"))
+    usage_parser.add_argument("--end-date", help=_tr("结束日期（YYYY-MM-DD），默认为今天", "End date (YYYY-MM-DD), default: today"))
+    usage_parser.add_argument("--base-url", help=_tr("API Key 所属区域的 API 地址", "API URL for the region of your API key"))
     use_parser = commands.add_parser(
-        "use", help="choose the API: api (official, default), oxr (free tier, no login) or private; show them without one"
+        "use", help=_tr("查看或切换服务模式", "Show or switch the current service mode"),
+        description=_tr("不指定模式时显示当前配置。切换服务会清除登录信息和原服务地址。",
+                        "Omit the mode to show the current configuration. Switching clears the session and previous URL."),
     )
-    use_parser.add_argument("mode", nargs="?", choices=["api", "oxr", "private"])
-    use_parser.add_argument("--url", help="private deployment address, such as https://your-host/api/v1")
+    use_parser.add_argument(
+        "mode", nargs="?", choices=["api", "oxr", "private"],
+        help=_tr("api 官方 API（默认），oxr 免费服务，private 私有化部署",
+                 "api (official, default), oxr (free) or private (self-hosted)"),
+    )
+    use_parser.add_argument(
+        "--url", help=_tr("私有化部署地址，例如 https://your-host/api/v1", "Private deployment URL, such as https://your-host/api/v1")
+    )
     args = parser.parse_args(argv)
 
     try:

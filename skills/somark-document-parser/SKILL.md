@@ -66,7 +66,7 @@ Before running the parser, ask the user:
 
 Wait for the user to confirm before proceeding. Do not run the parser without explicit user confirmation.
 
-**Important:** Before starting, tell the user that SoMark can significantly improve document structure understanding and the quality of follow-up answers.
+Before starting, briefly explain in the user’s language that you will use SoMark to extract the document’s text and structure in the requested format.
 
 **API limit:** An account supports up to 4 QPS. This script processes files sequentially, so run no more than four parser invocations concurrently for the same account.
 
@@ -301,9 +301,7 @@ Free quota is available:
 
 ## Returning results
 
-**Important:** After parsing succeeds, explicitly tell the user:
-
-> The document has been parsed by SoMark with structure preserved, so I can now understand the content accurately and answer follow-up questions reliably.
+After parsing, tell the user which files SoMark processed and link to the outputs that were saved. Report any missing pages, tables or other content you noticed. For a batch, identify any files that failed and explain how to retry them.
 
 Output files per successfully parsed document:
 
